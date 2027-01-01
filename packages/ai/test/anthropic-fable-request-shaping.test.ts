@@ -334,6 +334,32 @@ describe("Anthropic adaptive-only thinking disable", () => {
 		expect(payload.output_config?.effort).toBeUndefined();
 	});
 
+	it.each(["claude-opus-5-6", "claude-sonnet-5-6"])(
+		"runs %s at low effort when thinking is turned off, since it accepts neither disabled nor between_tools",
+		async id => {
+			const direct = await capturePayload(makeAnthropicModel(id), { thinkingEnabled: false });
+			let simple: CapturedPayload | undefined;
+			await streamSimple(makeAnthropicModel(id), CONTEXT, {
+				apiKey: "test-key",
+				signal: abortedSignal(),
+				disableReasoning: true,
+				onPayload: captured => {
+					simple = captured as CapturedPayload;
+				},
+			}).result();
+
+			for (const payload of [direct, simple]) {
+				expect(["adaptive", undefined]).toContain(payload?.thinking?.type);
+				expect(payload?.output_config?.effort).toBe("low");
+			}
+		},
+	);
+
+	it.each(["claude-opus-5-6", "claude-sonnet-5-6"])("downgrades a forced tool choice to auto on %s", async id => {
+		const payload = await capturePayload(makeAnthropicModel(id), { toolChoice: "any" });
+		expect(payload.tool_choice?.type).toBe("auto");
+	});
+
 	it("keeps Sonnet 5 on adaptive-only omission, never sending between_tools", async () => {
 		const payload = await capturePayload(makeAnthropicModel("claude-sonnet-5"), {
 			thinkingEnabled: false,

@@ -72,6 +72,7 @@ pi-*.html
 packages/coding-agent/export-assets/
 packages/coding-agent/src/export/html/viewer.generated.js
 packages/coding-agent/src/export/html/marked.generated.js
+packages/coding-agent/src/tools/browser/relay/extension.generated.json
 packages/natives/npm/
 /runs/
 sdk/python/omp-rpc/src/omp_rpc.egg-info/

@@ -3,7 +3,7 @@
 		"tag": "v18.10.3+build.40993232157.1",
 		"commit": "4f821b135cda8a46ab7669c8522f9e58fe4a84d0"
 	},
-	"forkRevision": "c0b17f45c9125c34de1296d4cc59b9f365af24a9",
+	"forkRevision": "a33d23e1d29fb9decbee4c9f12376c3f716138ac",
 	"fork": {
 		"stable": {
 			"settings": [
@@ -250,7 +250,6 @@
 			"commands": [
 				"advisor restart",
 				"chron",
-				"idioma",
 				"language",
 				"live configure",
 				"moa web",
@@ -263,6 +262,31 @@
 		}
 	},
 	"upstream": [
+		{
+			"version": "19.1.1+pre-jsx",
+			"previous": "028f1d6b495425022db0a417e4bb134a919cfed3",
+			"through": "22cf5e8204fd1665b74bc49764faa8721efe917e",
+			"entries": {
+				"settings": [
+					"binja.installDir",
+					"binja.python",
+					"computer.takeover",
+					"edit.magic.model",
+					"mcp.idleStopMinutes",
+					"mcp.shared",
+					"pty.notify",
+					"todo.backend",
+					"tools.commandDocs",
+					"tools.commandInline",
+					"tools.commandNotices",
+					"tools.commands",
+					"tui.vimShowCommand",
+					"tui.vimStartMode",
+					"tui.vimYankToClipboard"
+				],
+				"commands": []
+			}
+		},
 		{
 			"version": "19.0.0",
 			"previous": "679691a78141de0dd6ba1b7a5d5c1b1d7d967a63",
@@ -362,7 +386,6 @@
 					"advisor.continueSeverity",
 					"async.printWake",
 					"async.widgets",
-					"computer.backgroundFallback",
 					"display.advisorCollapsedLines",
 					"extensionHandlers.modeControl",
 					"extensionRenderers.assistantText",
@@ -379,9 +402,7 @@
 					"session.worktreeScope",
 					"sharpshooter.minPromptLength",
 					"shellCommandPrefix",
-					"tools.restrictedFolders",
-					"tools.xdevNotices",
-					"tui.completeScrollback"
+					"tools.restrictedFolders"
 				],
 				"commands": ["forget-approvals", "local", "subagents"]
 			}

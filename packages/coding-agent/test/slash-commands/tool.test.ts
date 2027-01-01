@@ -13,7 +13,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { createXdevState, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createToolCommandState, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/builtin-names";
 import { SettingsList } from "@oh-my-pi/pi-tui/components/settings-list";
 import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
@@ -59,8 +59,8 @@ function harness(inventory = false) {
 		getSessionSpawns: () => "*",
 		toolRegistry: registry,
 	};
-	const xdev = createXdevState(source, registry, new Set(registry.keys()), new Set([device.name]));
-	source.xdev = xdev;
+	const toolCommands = createToolCommandState(source, registry, new Set(registry.keys()), new Set([device.name]));
+	source.toolCommands = toolCommands;
 	const auth = createInMemoryAuthStorage();
 	const session = new AgentSession({
 		agent: new Agent({
@@ -78,7 +78,7 @@ function harness(inventory = false) {
 		evalBoundToolNames: evalBound ? [evalBound.name] : undefined,
 		toolRegistry: registry,
 		builtInToolNames: ["read", "edit"],
-		xdev,
+		toolCommands,
 	});
 	disposals.push(async () => {
 		await session.dispose();
@@ -153,7 +153,7 @@ describe("Settings Tools catalogue", () => {
 		);
 		for (const [name, status] of [
 			["read", "Direct"],
-			[device.name, "Via xd://"],
+			[device.name, "Via command"],
 			["mcp__fixture_eval", "Via eval"],
 		]) {
 			expect(available?.rows.find(row => row.label === name)?.control).toEqual({
@@ -212,7 +212,7 @@ describe("Settings Tools catalogue", () => {
 
 	it("updates a mounted tool arriving in an open panel without leaking a removed registration", () => {
 		const { prefs, source, registry, device } = settingsPanel();
-		const mounts = source.xdev!.mountedNames;
+		const mounts = source.toolCommands!.mountedNames;
 		const name = "mcp__late_tool";
 		prefs();
 		registry.set(name, { ...device, name });
@@ -221,7 +221,7 @@ describe("Settings Tools catalogue", () => {
 			prefs()
 				.sections.find(section => section.id === "in-this-session")
 				?.rows.find(row => row.label === name)?.control,
-		).toMatchObject({ label: "Via xd://" });
+		).toMatchObject({ label: "Via command" });
 		mounts.delete(name);
 		expect(
 			prefs()

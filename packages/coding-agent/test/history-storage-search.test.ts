@@ -32,6 +32,23 @@ afterEach(async () => {
 });
 
 describe("HistoryStorage.search", () => {
+	it("applies the same time window and latest provenance to regex hits before and after flush", async () => {
+		const storage = await freshStorage();
+		await seed(storage, ["build old", "build moved"]);
+		const since = storage.getRecent(1)[0]!.created_at * 1000;
+		vi.advanceTimersByTime(2000);
+		const writes = [storage.add("build moved", "/other"), storage.add("build new", "/tmp/test")];
+		const check = () => {
+			const filter = { cwd: "/tmp/test", window: { since, until: since + 2000 } };
+			expect(storage.search("/^build /", 1, filter).map(row => row.prompt)).toEqual(["build old"]);
+			expect(storage.search("/^build /", 1, { cwd: filter.cwd }).map(row => row.prompt)).toEqual(["build new"]);
+		};
+		check();
+		vi.advanceTimersByTime(100);
+		await Promise.all(writes);
+		check();
+	});
+
 	it("removes deleted prompts from search and permits reinserting them", async () => {
 		const storage = await freshStorage();
 		await seed(storage, ["commit one", "commit two"]);

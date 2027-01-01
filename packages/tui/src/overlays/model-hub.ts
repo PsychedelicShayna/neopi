@@ -1014,6 +1014,12 @@ export class ModelHubComponent implements Component {
 	#strip: StripState | null = null;
 	#assignmentPending = false;
 	/**
+	 * The role the last successful hub assign wrote, and the row it was made on. The
+	 * row's chip now reads as assigned, so Enter there would toggle the role off; a
+	 * repeat Enter must not. Cleared when the cursor moves to another row or the view changes.
+	 */
+	#committed: { selector: string; role: string; scope: ModelRoleSelectionScope | undefined } | null = null;
+	/**
 	 * Last preset ctrl+←/→ tried in this hub, with the settings revision after the
 	 * attempt; steps from it while nothing matches the setup or nothing changed since.
 	 */
@@ -1167,6 +1173,9 @@ export class ModelHubComponent implements Component {
 		};
 		this.#browser.onCancel = () => this.#cancel();
 		this.#browser.onQueryChange = query => this.#onQueryChanged(query);
+		this.#browser.onSelectionChange = item => {
+			if (item?.selector !== this.#committed?.selector) this.#committed = null;
+		};
 
 		// Hydrate from the cached snapshot so the first key can act on it.
 		this.#syncFromRegistryState();
@@ -1823,6 +1832,7 @@ export class ModelHubComponent implements Component {
 		if (!this.#entries.some(entry => entry.id === id)) return;
 		if (id !== this.#activeEntryId) this.#folderRulesPanel = undefined;
 		this.#activeEntryId = id;
+		this.#committed = null;
 		this.#sidebarFollowActive = true;
 		this.#pinnedActionFocused = false;
 		this.#applyScope();
@@ -2481,6 +2491,7 @@ export class ModelHubComponent implements Component {
 		if (!item.model.reasoning) {
 			const result = this.#callbacks.onAssign(item.model, role, ThinkingLevel.Inherit, item.selector, scope);
 			this.#finishAssignment(result, () => {
+				this.#committed = { selector: item.selector, role, scope };
 				this.#refreshAfterMutation();
 				if (returnToRoles) {
 					this.#setActiveEntry("roles");
@@ -3141,6 +3152,7 @@ export class ModelHubComponent implements Component {
 					: ThinkingLevel.Inherit;
 		const result = this.#callbacks.onAssign(item.model, role, level, item.selector, scope, selection);
 		this.#finishAssignment(result, () => {
+			this.#committed = { selector: item.selector, role, scope };
 			this.#closeStrip();
 			this.#refreshAfterMutation();
 		});
@@ -3367,13 +3379,21 @@ export class ModelHubComponent implements Component {
 					this.#assignRole(strip.item, chip.role, false, chip.scope);
 				}
 				return;
-			case "unassign":
-				if (chip.role) {
+			case "unassign": {
+				const committed = this.#committed;
+				// A repeat Enter on the row just committed is not a toggle back; moving the cursor re-arms it.
+				const repeatOfCommit =
+					committed !== null &&
+					committed.selector === strip.item.selector &&
+					committed.role === chip.role &&
+					committed.scope === chip.scope;
+				if (chip.role && !repeatOfCommit) {
 					this.#callbacks.onUnassign(chip.role, chip.scope);
 					this.#refreshAfterMutation();
 				}
 				this.#closeStrip();
 				return;
+			}
 			case "fallback":
 				this.#openFallbackChoice(strip.item, { role: "default", index: null });
 				return;
@@ -4501,16 +4521,22 @@ export class ModelHubComponent implements Component {
 		const count = strip.kind === "effortLevels" ? strip.toggle.options.length : strip.chips.length;
 		if (count === 0) return;
 		if (action.kind === "move" || (action.kind === "horizontal" && horizontalChips)) {
-			strip.index = Math.max(0, Math.min(count - 1, strip.index + action.delta));
+			const next = Math.max(0, Math.min(count - 1, strip.index + action.delta));
+			if (next !== strip.index) this.#committed = null;
+			strip.index = next;
 			return;
 		}
 		if (action.kind === "boundary") {
-			strip.index = action.edge === "first" ? 0 : count - 1;
+			const next = action.edge === "first" ? 0 : count - 1;
+			if (next !== strip.index) this.#committed = null;
+			strip.index = next;
 			return;
 		}
 		if (action.kind === "halfPage" || action.kind === "page") {
 			const step = action.kind === "page" ? count : Math.max(1, Math.floor(count / 2));
-			strip.index = Math.max(0, Math.min(count - 1, strip.index + step * action.delta));
+			const next = Math.max(0, Math.min(count - 1, strip.index + step * action.delta));
+			if (next !== strip.index) this.#committed = null;
+			strip.index = next;
 			return;
 		}
 		if (strip.kind === "effortLevels") {
@@ -4751,6 +4777,7 @@ export class ModelHubComponent implements Component {
 				strip.kind !== "pattern" &&
 				this.#frame.selectChipAt(strip, footerColumn)
 			) {
+				this.#committed = null;
 				if (strip.kind === "selectorChoice") this.#activateSelectorChoice(strip);
 				else this.#activateStripChip();
 			}
@@ -5980,6 +6007,7 @@ export class ModelHubComponent implements Component {
 					} else {
 						if (strip.kind === "name" || strip.kind === "pattern" || !strip.chips[index]) return;
 						strip.index = index;
+						this.#committed = null;
 						if (strip.kind === "selectorChoice") this.#activateSelectorChoice(strip);
 						else this.#activateStripChip();
 					}
@@ -7510,12 +7538,14 @@ export class ModelHubComponent implements Component {
 				} else {
 					if (strip.kind === "name" || strip.kind === "pattern" || !strip.chips[index]) return;
 					strip.index = index;
+					this.#committed = null;
 					if (strip.kind === "selectorChoice") this.#activateSelectorChoice(strip);
 					else this.#activateStripChip();
 				}
 				return;
 			}
 			case "stripApply": {
+				this.#committed = null;
 				const strip = this.#strip;
 				if (strip?.kind === "pattern") this.#submitSelectorPattern(strip);
 				else if (strip?.kind === "effortLevels") this.#confirmEffortLevels(strip);

@@ -4,9 +4,9 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import type { DesktopCapabilities } from "@oh-my-pi/pi-natives";
 import { once } from "@oh-my-pi/pi-utils";
+import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
-import { render as renderPrompt } from "@oh-my-pi/pi-utils/prompt";
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "text" };
 import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -14,6 +14,7 @@ import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } fro
 import {
 	type ComputerScreenshot,
 	type ComputerSessionSnapshot,
+	modelChoosesTakeover,
 	type RunErrorPayload,
 	screenStateNotice,
 	secureInputNotice,
@@ -31,7 +32,7 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { clampTimeout } from "./tool-timeouts";
 
 import {
-	cfgComputerBackgroundFallback,
+	cfgComputerTakeover,
 	cfgComputerDisplay,
 	cfgComputerEnabled,
 	cfgComputerMaxHeight,
@@ -132,6 +133,25 @@ export function computerApproval(args: unknown): ToolApprovalDecision {
 	return args.action === "run" && "read_only" in args && args.read_only === true ? "read" : "exec";
 }
 
+/**
+ * Computer prompts rendered for who decides takeover: the model, under the default `computer.takeover` modes, or
+ * omp, under `foreground` and `always`. Each template has those two variants, rendered once.
+ */
+const modelTakeoverRenders = new Map<string, string>();
+const ompTakeoverRenders = new Map<string, string>();
+
+function renderComputerPrompt(template: string, mode: ComputerSessionSnapshot["takeover"], bundled: boolean): string {
+	const ompTakeover = !modelChoosesTakeover(mode);
+	if (!bundled) return prompt.render(template, { ompTakeover });
+	const renders = ompTakeover ? ompTakeoverRenders : modelTakeoverRenders;
+	let rendered = renders.get(template);
+	if (rendered === undefined) {
+		rendered = prompt.render(template, { ompTakeover });
+		renders.set(template, rendered);
+	}
+	return rendered;
+}
+
 /** Create the enabled-only computer host prelude for one tool session. */
 export function createComputerPrelude(
 	session: ToolSession,
@@ -142,7 +162,7 @@ export function createComputerPrelude(
 	const unregisterOwner = registerComputerController(session.getEvalKernelOwnerId?.() ?? undefined, controller);
 	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 	// JavaScript or Python kernel actually asks for its enabled preludes.
-	const { computerPreludeAssets, getComputerPreludeDocumentation } = require("./computer/prelude-definition");
+	const { computerPreludeAssets } = require("./computer/prelude-definition");
 	session.registerDisposeCallback?.(() => {
 		unregisterOwner();
 		void controller.close();
@@ -150,8 +170,11 @@ export function createComputerPrelude(
 
 	return {
 		name: "computer",
-		get documentation(): string {
-			return getComputerPreludeDocumentation(session.cwd);
+		// Read when the prompt is built, so a changed computer.takeover re-announces the prelude with the new text.
+		get documentation() {
+			const template = computerPreludeAssets.documentation;
+			const { text } = resolvePromptAsset("tools/computer.md", template, { cwd: session.cwd });
+			return renderComputerPrompt(text, cfgComputerTakeover.get(session.settings), text === template);
 		},
 		inlineDocumentation: true,
 		javascript: computerPreludeAssets.javascript,
@@ -159,7 +182,7 @@ export function createComputerPrelude(
 		exports: ["computer"],
 		get guidance(): string {
 			const { text } = resolvePromptAsset("system/computer-use.md", computerUsePrompt, { cwd: session.cwd });
-			return text === computerUsePrompt ? text : renderPrompt(text);
+			return renderComputerPrompt(text, cfgComputerTakeover.get(session.settings), text === computerUsePrompt);
 		},
 		approval: computerApproval,
 		enabled: () => cfgComputerEnabled.get(session.settings) === true,
@@ -259,7 +282,7 @@ function buildComputerSnapshot(session: ToolSession, readOnly: boolean): Compute
 			: configuredMaxHeight,
 		display: cfgComputerDisplay.get(session.settings),
 		readOnly,
-		backgroundFallback: cfgComputerBackgroundFallback.get(session.settings),
+		takeover: cfgComputerTakeover.get(session.settings),
 		displayTurn: computerTurnInFlight(session.getEvalKernelOwnerId?.() ?? undefined),
 	};
 }

@@ -1,7 +1,7 @@
 import type { InlineAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import * as path from "node:path";
-import { type CallRecord, ChangeJournal, callDetails } from "./commit/selective/journal";
+import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
 import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
@@ -182,9 +182,9 @@ import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal }
 import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
-import { stripXdUnderscorePrefix, stripXdUrlPrefix } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { holdSharedLsp } from "./lsp/client";
 import { loadConfig as loadLspConfig } from "./lsp/config";
+import { holdSharedMcp } from "./mcp/host/access";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
 	deduplicateMCPToolsByName,
@@ -196,7 +196,6 @@ import {
 	MCPUnknownServerError,
 	type MCPManagerApi,
 	type MCPToolScope,
-	MCPToolCache,
 	type MCPToolsLoadResult,
 	reconnectMCPServers,
 	resolveMCPTransformContext,
@@ -211,7 +210,7 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
-import bundledMcpXdevGuidanceTemplate from "./prompts/system/mcp-xdev-guidance.md" with { type: "text" };
+import bundledMcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import bundledLateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentLifecycleManager } from "./registry/agent-lifecycle";
 import { advisorAgentId, trackLiveAdvisors } from "./registry/live-advisors";
@@ -318,9 +317,10 @@ import {
 } from "./spotlight/session";
 import {
 	collectMountedMCPToolRoutes,
-	projectMountedMCPXdevGuidance,
+	projectMountedMCPToolCommandGuidance,
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
+	standbyTools,
 } from "./session/session-tools";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import {
@@ -368,7 +368,7 @@ import {
 	BUILTIN_TOOLS,
 	createTools,
 	createVibeTools,
-	createXdevState,
+	createToolCommandState,
 	type DeferredDiagnosticsEntry,
 	defaultLoadModeForToolName,
 	discoverStartupLspServers,
@@ -377,16 +377,18 @@ import {
 	GlobTool,
 	GrepTool,
 	HIDDEN_TOOLS,
-	isMountableUnderXdev,
+	isMountableAsToolCommand,
 	type LspStartupServerInfo,
-	listXdevTools,
-	planXdevPromptDocs,
+	listToolCommands,
+	planToolCommandPromptDocs,
 	ReadTool,
 	releaseComputerSessionsForOwner,
-	renderXdevPromptDocs,
+	renderToolCommandPromptDocs,
 	resolveBuiltinToolPlan,
-	resolveMountedXdevExecutable,
+	resolveMountedToolCommandExecutable,
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
+	SPECIAL_TOOL_NAMES,
+	specialToolApplies,
 	supportsExternalThinking,
 	type Tool,
 	type ToolSession,
@@ -395,7 +397,8 @@ import {
 	WebSearchTool,
 	WriteTool,
 	warmupLspServers,
-	xdevEntries,
+	toolCommandEntries,
+	toolCommandHostAvailable,
 } from "./tools";
 import {
 	createModelJobCaptionWriter,
@@ -407,7 +410,7 @@ import {
 	resolveToolCallIntent,
 } from "./job-widgets";
 import { createBrowserPrelude } from "./tools/browser";
-import { isMCPToolName, normalizeToolNames } from "./tools/builtin-names";
+import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
 import { createComputerPrelude } from "./tools/computer";
 import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
@@ -450,11 +453,12 @@ import {
 	cfgToolsAbortOnFabricatedResult,
 	cfgToolsIntentTracing,
 	cfgToolsMaxTimeout,
-	cfgToolsXdev,
-	cfgToolsXdevDocs,
-	cfgToolsXdevInlineDevices,
+	cfgToolsCommands,
+	cfgToolsCommandDocs,
+	cfgToolsCommandInline,
 	cfgSessionToolGates,
 	intentTracingActive,
+	cfgTodoBackend,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled } from "./autolearn/settings";
@@ -521,9 +525,10 @@ import {
 	cfgMcpEvalNamespaces,
 	cfgMcpNotificationDebounceMs,
 	cfgMcpNotifications,
+	cfgMcpIdleStopMinutes,
+	cfgMcpShared,
 	cfgMcpStartupTimeoutMs,
 } from "./mcp/settings";
-import { cfgPlanEnabled } from "./plan-mode/settings";
 import { cfgSecretsEnabled } from "./secrets/settings";
 import {
 	cfgSnapcompactShape,
@@ -700,7 +705,7 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 
 	/** Auth storage for credentials. Default: discoverAuthStorage(agentDir) */
 	authStorage?: AuthStorage;
-	/** Model registry. Default: discoverModels(authStorage, agentDir) */
+	/** Model registry. Default: constructed from <agentDir>/models.yml */
 	modelRegistry?: ModelRegistry;
 	/**
 	 * Request credential resolver. Defaults to the model registry's normal
@@ -809,6 +814,8 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 	resolveServiceTierByFamily?: (model: Model | undefined) => ServiceTierByFamily;
 	/** Models available for cycling (Ctrl+P in interactive mode) */
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel; explicitThinkingLevel?: boolean }>;
+	/** The cycling scope was derived from enabledModels rather than an explicit override. */
+	scopedModelsFromSettings?: boolean;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
 	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
@@ -1025,7 +1032,7 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
 	toolNames?: string[];
-	/** Names from `toolNames` that a fork inherits as `xd://` devices rather than explicit top-level tools. */
+	/** Names from `toolNames` that a fork inherits as tool commands rather than explicit top-level tools. */
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
 	restrictToolNames?: boolean;
@@ -1051,6 +1058,11 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
+	/**
+	 * Mark the session as a `/tan` fork: an idle wait then steers the fork to
+	 * wait again while its assignment is blocked.
+	 */
+	tanFork?: boolean;
 	/** Parent Hindsight state to alias for subagent memory tools. */
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	/** Parent Mnemopi state: subagents alias it; a top-level fork (`/tan`) inherits its delivered recall. */
@@ -1410,7 +1422,7 @@ export async function loadSessionExtensions(
 	const storage = settings.getStorage();
 	const { eager, deferred } =
 		loadOptions.deferStartupSafe && storage
-			? await partitionStartupExtensions(storage, paths, cwd)
+			? await partitionStartupExtensions(storage, paths, cwd, cfgTodoBackend.get(settings))
 			: { eager: paths, deferred: [] };
 	const result = await logger.time("loadExtensions", loadExtensions, eager, cwd, eventBus);
 	if (storage) await recordStartupVerdicts(storage, result.extensions);
@@ -1949,6 +1961,7 @@ const CAPTURE_ADVERTISED_KEYS = [
 /** `AgentTool` keys that run code or let a call reach an effect; a refused copy has none of them. */
 const CAPTURE_DROPPED_KEYS = [
 	"execute",
+	"servesToolCommandLine",
 	"openArgStream",
 	"docTopics",
 	"concurrency",
@@ -2154,10 +2167,11 @@ export function createAutoLearnCaptureRunner(
  * const { session } = await createAgentSession();
  *
  * // With explicit model
- * import { getModel } from '@oh-my-pi/pi-ai';
+ * import { ThinkingLevel } from '@oh-my-pi/pi-agent-core';
+ * import { getBundledModel } from '@oh-my-pi/pi-catalog/models';
  * const { session } = await createAgentSession({
- *   model: getModel('anthropic', 'claude-opus-4-5'),
- *   thinkingLevel: 'high',
+ *   model: getBundledModel('anthropic', 'claude-opus-4-5'),
+ *   thinkingLevel: ThinkingLevel.High,
  * });
  *
  * // Continue previous session
@@ -3027,6 +3041,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
@@ -3051,7 +3066,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolByName: name => session?.getToolByName(name),
 			getEnabledToolNames: () =>
 				session?.getEnabledToolNames() ?? [
-					...new Set([...activeToolNames, ...(toolSession.xdev?.mountedNames ?? [])]),
+					...new Set([...activeToolNames, ...(toolSession.toolCommands?.mountedNames ?? [])]),
 				],
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
@@ -3124,7 +3139,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					path: change.path,
 					before: change.before,
 					after: change.after,
-					beforeMtimeMs: change.beforeMtimeMs,
 				});
 			},
 			getTodoPhases: () => session.getTodoPhases(),
@@ -3175,6 +3189,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			authStorage,
 			modelRegistry,
 			getTelemetry: () => agent?.telemetry,
+			// Late-bound: the session is constructed after this object; completion()
+			// and other oneshots record here so their frames surface in `/debug`.
+			get rawSseDebugBuffer() {
+				return session?.rawSseDebugBuffer;
+			},
 			// A root's own manager, or the spawning root's manager handed down to a
 			// subagent, so bash/task/eval completions flow into the conversation
 			// that owns them and never into another root hosted in-process.
@@ -3317,6 +3336,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Restricted sessions cannot inherit or discover MCP capabilities.
 		const enableMCP = !restrictToolNames && (options.enableMCP ?? true);
+		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
+		// state read whenever a server is attached, so like the shared-LSP mode below
+		// only a session that binds process state holds it, until disposed. Taken
+		// before discovery so the first connects already go to the shared host.
+		const sharedMcp = bindsProcessState ? holdSharedMcp(enableMCP && cfgMcpShared.get(settings)) : undefined;
+		if (sharedMcp) {
+			// Released on dispose, and by a startup that fails before any session exists to dispose.
+			disposeCallbacks.add(sharedMcp.release);
+			startupCleanup.defer(sharedMcp.release);
+		}
+		const mcpIdleStopMs = cfgMcpIdleStopMinutes.get(settings) * 60_000;
 		let mcpManager: MCPManagerApi | undefined = enableMCP ? options.mcpManager : undefined;
 		// A subagent worker thread never connects MCP servers itself: it reuses the main thread's manager.
 		if (enableMCP && !mcpManager && !isMainThread()) mcpManager = MCPManager.instance();
@@ -3361,8 +3391,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (unmatchedIncludes && unmatchedIncludes.length > 0) throw new MCPUnknownServerError(unmatchedIncludes);
 			}
 			if (deferMCPDiscoveryForUI) {
-				const cacheStorage = settings.getStorage();
-				const deferredMCPManager = new MCPManager(cwd, cacheStorage ? new MCPToolCache(cacheStorage) : null);
+				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
@@ -3382,15 +3411,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							);
 							// The session can be torn down while servers are still connecting.
 							// Don't resurrect tools on a disposed session, and don't leak the
-							// transports/subprocesses the connect just spawned.
+							// server leases the connect just took.
 							if (liveSession.isDisposed) {
 								await deferredMCPManager.disconnectAll();
 								return;
 							}
 							applyMCPEnvironment(mcpResult);
 							logMCPLoadErrors(mcpResult.errors);
-							// Connected MCP tools (and cached routes of servers still connecting) are
-							// enabled and mounted under xd:// devices right away, so a turn whose
+							// Connected MCP tools are
+							// enabled and mounted as tool commands right away, so a turn whose
 							// wait runs out still carries them.
 							await liveSession.refreshMCPTools(mcpResult.tools);
 							// Discovery returns after the startup window while slower servers keep
@@ -3412,10 +3441,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			} else {
 				const mcpResult = await logger.time("discoverAndLoadMCPTools", discoverAndLoadMCPTools, cwd, {
 					...mcpDiscoverOptions,
-					cacheStorage: settings.getStorage(),
+					idleStopMs: mcpIdleStopMs,
 					authStorage,
 				});
 				const discoveredMCPManager = mcpResult.manager;
+				// Its servers hold host leases from here on; a startup that fails before a
+				// session owns the manager must give them back.
+				startupCleanup.defer(() => {
+					void discoveredMCPManager.disconnectAll().catch(() => {});
+				});
 				ownedMcpManager = discoveredMCPManager;
 				mcpManager = discoveredMCPManager;
 				toolSession.mcpManager = discoveredMCPManager;
@@ -4482,11 +4516,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Native built-in implementations backing same-tool `ctx.invokeTool`, so a tool that
 		// re-registers a built-in (e.g. wrapping `write`) can delegate to the original — reaching the
 		// unwrapped native execute, which inherits the caller's already-granted approval rather than
-		// re-running the gate. Seeded from the xdev registry when present (it retains discoverable
-		// built-ins like `browser` that xdev partitioning removes from the active tool array), else
+		// re-running the gate. Seeded from the toolCommands registry when present (it retains discoverable
+		// built-ins like `browser` that toolCommands partitioning removes from the active tool array), else
 		// from the built-in registry; captured before the ExtensionToolWrapper pass so the natives
 		// stay unwrapped. The extension runner exposes it to re-registered tools via createContext.
-		const nativeToolsByName = new Map<string, Tool>(toolSession.xdev?.tools ?? undefined);
+		const nativeToolsByName = new Map<string, Tool>(toolSession.toolCommands?.tools ?? undefined);
 
 		const registeredTools = restrictToolNames ? [] : extensionRunner.getAllRegisteredTools();
 		const initialRegisteredTools = new WeakSet(registeredTools);
@@ -4531,7 +4565,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		// All built-in tools are active (conditional tools like git/ask return null from factory if disabled)
-		const builtInRegistryToolNames = toolSession.xdev?.builtInNames ?? new Set(toolRegistry.keys());
+		const builtInRegistryToolNames = toolSession.toolCommands?.builtInNames ?? new Set(toolRegistry.keys());
 		// Capture the native built-in implementations before extension re-registration replaces registry
 		// entries and before the ExtensionToolWrapper pass below, so `ctx.invokeTool` reaches the
 		// unwrapped native execute (inheriting the caller's already-granted approval, not re-gating).
@@ -4646,31 +4680,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return cursorBridgeEditTool;
 		};
 
-		let writeRegistration: Promise<boolean> | undefined;
-		const ensureWriteRegistered = (): Promise<boolean> => {
-			if (toolRegistry.has("write")) return Promise.resolve(builtInRegistryToolNames.has("write"));
-			if (restrictToolNames) return Promise.resolve(false);
-			writeRegistration ??= (async () => {
-				const writeTool = await logger.time("createTools:write:session", BUILTIN_TOOLS.write, toolSession);
-				if (!writeTool || toolRegistry.has("write")) return builtInRegistryToolNames.has("write");
-				const nativeWrite = wrapToolWithMetaNotice(writeTool);
-				toolRegistry.set(writeTool.name, new ExtensionToolWrapper(nativeWrite, extensionRunner) as Tool);
-				builtInRegistryToolNames.add(writeTool.name);
-				nativeToolsByName.set(writeTool.name, nativeWrite);
-				return true;
-			})().finally(() => {
-				writeRegistration = undefined;
-			});
-			return writeRegistration;
-		};
-
 		// Goal mode can be enabled after the session was created (settings UI,
 		// `/set goal.enabled true`). The eager registration above only runs at
 		// creation, so a runtime enable would leave the registry without `goal`
 		// and `#enterGoalMode`'s `setActiveToolsByName([...tools, "goal"])` would
 		// silently drop the unknown name — goal mode starts, the model is told to
 		// use the `goal` tool, and the call fails (issue #9444). Register it
-		// lazily on demand, mirroring `ensureWriteRegistered`.
+		// lazily on demand.
 		let goalRegistration: Promise<boolean> | undefined;
 		const ensureGoalRegistered = (): Promise<boolean> => {
 			if (toolRegistry.has("goal")) return Promise.resolve(builtInRegistryToolNames.has("goal"));
@@ -4689,22 +4705,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return goalRegistration;
 		};
 
-		// `tools.xdev` flips allocate or release the `xd://` state createTools builds
-		// over the canonical map; the session re-partitions on its next apply. Like
-		// createTools, mounting needs a built-in `write` transport.
-		const syncXdevState = (): void => {
+		// `tools.commands` flips allocate or release the tool command state createTools
+		// builds over the canonical map; the session re-partitions on its next apply. Mounting
+		// needs a native `bash` to run the commands, in the registry slot or behind a same-name
+		// extension override.
+		const commandHostAvailable = (): boolean =>
+			toolCommandHostAvailable(builtInRegistryToolNames, name => extensionRunner.hasNativeTool(name));
+		const syncToolCommandState = (): void => {
 			const wanted =
-				!restrictToolNames &&
-				cfgToolsXdev.get(settings) &&
-				toolRegistry.has("write") &&
-				builtInRegistryToolNames.has("write");
-			if (wanted === (toolSession.xdev !== undefined)) return;
+				!restrictToolNames && cfgToolsCommands.get(settings) && toolRegistry.has("bash") && commandHostAvailable();
+			if (wanted === (toolSession.toolCommands !== undefined)) return;
 			if (wanted) {
-				toolSession.xdev = createXdevState(toolSession, toolRegistry, builtInRegistryToolNames);
+				toolSession.toolCommands = createToolCommandState(toolSession, toolRegistry, builtInRegistryToolNames);
 				return;
 			}
-			toolSession.xdev?.mountedNames.clear();
-			toolSession.xdev = undefined;
+			toolSession.toolCommands?.mountedNames.clear();
+			toolSession.toolCommands = undefined;
 		};
 		// Settings-gated tools follow live settings: `AgentSession.reconcileBuiltinTools`
 		// (run on every gating setting change) calls this under the registry lock.
@@ -4752,26 +4768,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const entry of custom.added) {
 				added.push({ name: entry.name, builtIn: false, activate: entry.hidden !== true });
 			}
-			syncXdevState();
-			return { added, removed, xdev: toolSession.xdev };
+			syncToolCommandState();
+			return { added, removed, toolCommands: toolSession.toolCommands };
 		};
 
-		// Existing staged/device paths need write registered before active-set assembly.
-		// Deferred MCP also registers it now, but refresh activates it only after a server connects.
-		// xd:// mounts ride the session's write grant: createTools either saw a
-		// granted write tool or registered a device-only transport one for an
-		// explicit-list session that omitted it, so xdev state always implies one.
-		const hasDeferrableTools = Array.from(toolRegistry.values()).some(tool => tool.deferrable === true);
-		const planModeAvailable = cfgPlanEnabled.get(settings);
-		if (!restrictToolNames && (hasDeferrableTools || planModeAvailable || deferMCPDiscoveryForUI)) {
-			await ensureWriteRegistered();
-		}
-
-		// oxlint-disable-next-line prefer-const -- captured by device closures before assignment
+		// oxlint-disable-next-line prefer-const -- captured by tool command closures before assignment
 		let cursorEventEmitter: ((event: AgentEvent) => void) | undefined;
-		// Cursor and the agent loop may call a mounted device by its top-level
+		// Cursor and the agent loop may call a mounted tool command by its tool
 		// name. Resolve that name from the canonical map and apply the same
-		// execution-only ACP decorator used by `write xd://<tool>`; docs and
+		// execution-only ACP decorator the command handler uses; docs and
 		// renderer lookup continue to use the undecorated canonical instance.
 		//
 		// `advertised` is the agent loop's per-request tool snapshot, the very set
@@ -4781,46 +4786,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// recovering a name against it would dispatch a tool that was never
 		// advertised while exact dispatch still answered from the snapshot.
 		// Callers with no request snapshot (the Cursor exec bridge) pass none and
-		// get device resolution only.
-		const resolveDeviceSpelling = (name: string, advertised: readonly AgentTool[]): AgentTool | undefined => {
-			const bareName = stripXdUrlPrefix(name);
-			const state = toolSession.xdev;
+		// get tool command resolution only.
+		const resolveToolCommandTool = (name: string, advertised: readonly AgentTool[] = []): AgentTool | undefined => {
+			const state = toolSession.toolCommands;
 			// An exact mounted name is the name itself, not a guess.
-			const exactDevice = state ? resolveMountedXdevExecutable(state, bareName) : undefined;
-			if (exactDevice) return exactDevice;
+			const exact = state ? resolveMountedToolCommandExecutable(state, name) : undefined;
+			if (exact) return exact;
 			// One lookup spanning BOTH presentation sets this request can reach, so
 			// the uniqueness rule applies across their union: an alias answered by
-			// a mounted device AND by a different advertised tool is ambiguous, not
+			// a mounted command AND by a different advertised tool is ambiguous, not
 			// a race the mounted set happens to win.
 			//
-			// `xd://` state exists only when `tools.xdev` is on and the session is
-			// unrestricted (`createTools`), so the advertised arm is what recovers
-			// an MCP alias when there is no state at all. That arm reads a set
-			// already execution-wrapped by `#applyActiveToolsByName`, so a
+			// Tool command state exists only when `tools.commands` is on and the
+			// session is unrestricted (`createTools`), so the advertised arm is what
+			// recovers an MCP alias when there is no state at all. That arm reads a
+			// set already execution-wrapped by `#applyActiveToolsByName`, so a
 			// deselected, `defaultInactive`, or hidden tool stays unreachable and
 			// no permission wrapper is bypassed. Only `mcp__`
 			// names yield candidates, so no first-party tool is reachable this way.
 			return resolveMCPToolAlias(
-				bareName,
+				name,
 				candidate =>
-					(state ? resolveMountedXdevExecutable(state, candidate) : undefined) ??
+					(state ? resolveMountedToolCommandExecutable(state, candidate) : undefined) ??
 					advertised.find(tool => tool.name === candidate),
 			);
 		};
-		// A model whose tool-name charset cannot carry `://` spells the prefix with
-		// underscores (`xd__recall`). Only a name every exact spelling missed is
-		// read that way, so a tool actually named `xd_<something>` keeps its own
-		// dispatch.
-		const resolveDeviceTool = (name: string, advertised: readonly AgentTool[] = []): AgentTool | undefined => {
-			const unprefixed = stripXdUnderscorePrefix(name);
-			return (
-				resolveDeviceSpelling(name, advertised) ??
-				(unprefixed === name ? undefined : resolveDeviceSpelling(unprefixed, advertised))
-			);
-		};
-		// Mounted devices are absent from the advertised tool set, so a miss on a
-		// device name has nothing to suggest unless the loop is told they exist.
-		const suggestDeviceToolNames = (): Iterable<string> => toolSession.xdev?.mountedNames ?? [];
+		// Mounted commands are absent from the advertised tool set, so a miss on a
+		// command name has nothing to suggest unless the loop is told they exist.
+		const suggestToolCommandNames = (): Iterable<string> => toolSession.toolCommands?.mountedNames ?? [];
 		// Cursor's resource frames ask what THIS client's servers advertise; only
 		// live connections have any. Built once: the advisor bridges answer from
 		// the same connections the primary does.
@@ -4846,7 +4839,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// bridge already passes one.
 			getCwd: () => sessionManager.getCwd(),
 			tools: toolRegistry,
-			getExecutableTool: resolveDeviceTool,
+			getExecutableTool: resolveToolCommandTool,
 			// `pi_edit` needs the `replace`-mode instance specifically, and the
 			// registry may still hold the session's own `edit` (any mode) when
 			// this session did not start on Cursor.
@@ -4868,9 +4861,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// while this predicate revokes before the await and rolls back on failure.
 			allowDirectFileMutation: () =>
 				(editWasGranted && toolSession.isToolActive?.("edit") === true) ||
-				(toolSession.isToolActive?.("write") === true &&
-					toolRegistry.has("write") &&
-					toolSession.deviceOnlyWrite !== true),
+				(toolSession.isToolActive?.("write") === true && toolRegistry.has("write")),
 		});
 
 		// Resolve the live inline-descriptors setting against the active model.
@@ -4935,7 +4926,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
-			xdev,
+			toolCommands,
 			personalityPreview,
 		): Promise<BuildSystemPromptResult> => {
 			const promptCwd = sessionManager.getCwd();
@@ -5080,28 +5071,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (memoryInstructions) appendParts.push(memoryInstructions);
 			if (launchProfilePrompt) appendParts.push(launchProfilePrompt);
 			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
-			// List each mounted MCP tool once. A routed tool that the xd:// catalog
+			// List each mounted MCP tool once. A routed tool that the command catalog
 			// would list carries its catalog summary on the route line and gets no
 			// catalog line; a tool the route bound omits keeps its catalog line.
-			const xdevPromptDocs = xdev
-				? planXdevPromptDocs(xdev, cfgToolsXdevDocs.get(settings), cfgToolsXdevInlineDevices.get(settings))
+			const toolCommandPromptDocs = toolCommands
+				? planToolCommandPromptDocs(
+						toolCommands,
+						cfgToolsCommandDocs.get(settings),
+						cfgToolsCommandInline.get(settings),
+					)
 				: undefined;
-			const projection = projectMountedMCPXdevGuidance(collectMountedMCPToolRoutes(xdev ? listXdevTools(xdev) : []));
+			const projection = projectMountedMCPToolCommandGuidance(
+				collectMountedMCPToolRoutes(toolCommands ? listToolCommands(toolCommands) : []),
+			);
 			const routedCatalogNames = new Set(
 				projection.mappings
-					.filter(mapping => xdevPromptDocs?.catalog.has(mapping.name))
+					.filter(mapping => toolCommandPromptDocs?.catalog.has(mapping.name))
 					.map(mapping => mapping.name),
 			);
 			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
 				appendParts.push(
 					renderPromptAsset(
-						"system/mcp-xdev-guidance.md",
-						bundledMcpXdevGuidanceTemplate,
+						"system/mcp-tool-command-guidance.md",
+						bundledMcpToolCommandGuidanceTemplate,
 						{
 							tools: projection.mappings.map(mapping => ({
 								mcpToolName: mapping.label,
 								path: mapping.path,
-								summary: xdevPromptDocs?.catalog.get(mapping.name),
+								summary: toolCommandPromptDocs?.catalog.get(mapping.name),
 							})),
 							hasCatalogOnlyTools: routedCatalogNames.size > 0,
 							hasOmittedTools: projection.hasOmittedMappings,
@@ -5159,10 +5156,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					);
 				}
 			}
-			// Mounted xd:// readers stay out of the direct inventory, but their skill
+			// Mounted reader commands stay out of the direct inventory, but their skill
 			// capability still drives catalog/URI guidance: project them into the
 			// compact metadata map (inventory rendering stays driven by `toolNames`).
-			const mountedPromptToolNames = xdev ? xdevEntries(xdev).map(entry => entry.name) : [];
+			const mountedPromptToolNames = toolCommands ? toolCommandEntries(toolCommands).map(entry => entry.name) : [];
 			const intentField = intentTracingActive(settings) && $env.PI_NO_INTENT !== "1" ? INTENT_FIELD : undefined;
 			const promptTools = projectSystemPromptToolMetadata(
 				tools,
@@ -5177,8 +5174,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				noContextFiles: omitContextFiles || options.noContextFiles,
 				excludeAgentsMd: options.excludeAgentsMd,
 				contextOnly: options.agentInheritance === "context",
-				xdevTools: xdev ? xdevEntries(xdev) : [],
-				xdevDocs: xdevPromptDocs ? renderXdevPromptDocs(xdevPromptDocs, routedCatalogNames) : "",
+				mountedCommands: toolCommands ? toolCommandEntries(toolCommands) : [],
+				toolCommandDocs: toolCommandPromptDocs
+					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
+					: "",
 				resolvedCustomPrompt: options.customSystemPrompt,
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
@@ -5206,8 +5205,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0),
 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
 				ovnfs: ovnfsCommand(settings),
-				writeTransportOnly:
-					toolSession.deviceOnlyWrite === true && toolSession.pendingFullWriteDescription !== true,
 				secretsEnabled: obfuscator?.obfuscates() === true,
 				resultShaping: spotlightExperiment ? SHAPE_RULE : undefined,
 				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
@@ -5305,17 +5302,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			explicitlyRequestedToolNames && inheritedMountedNames
 				? new Set(explicitlyRequestedToolNames.filter(name => !inheritedMountedNames.has(name)))
 				: explicitlyRequestedToolNameSet;
-		const xdevReadAvailable =
-			builtInRegistryToolNames.has("read") &&
-			(explicitlyRequestedToolNameSet === undefined || explicitlyRequestedToolNameSet.has("read"));
-		const xdevWriteAvailable =
-			builtInRegistryToolNames.has("write") &&
-			(explicitlyRequestedToolNameSet === undefined ||
-				explicitlyRequestedToolNameSet.has("write") ||
-				toolSession.deviceOnlyWrite === true);
-		const initialRequestedActiveToolNames = options.toolNames
-			? requestedActiveToolNames
-			: requestedActiveToolNames.filter(name => !defaultInactiveToolNames.has(name));
+		// Special tools are never requested: their presentation follows the command
+		// transport and whether each has something to act on (see below).
+		const initialRequestedActiveToolNames = (
+			options.toolNames
+				? requestedActiveToolNames
+				: requestedActiveToolNames.filter(name => !defaultInactiveToolNames.has(name))
+		).filter(name => !SPECIAL_TOOL_NAMES.has(name));
 		let initialToolNames = [...initialRequestedActiveToolNames];
 
 		// Custom tools and extension-registered tools are always included
@@ -5332,6 +5325,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				initialToolNames.push(name);
 			}
 		}
+		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
 
 		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
 		// namespace methods (same rule as `SessionTools` applies on every later change).
@@ -5340,31 +5334,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const evalBound = new Set(initialEvalBoundToolNames);
 			initialToolNames = initialToolNames.filter(name => !evalBound.has(name));
 		}
-		// Partition the initial enabled set for the xd:// transport. Tool instances
+		// Partition the initial enabled set for the command transport. Tool instances
 		// remain in the canonical map; only presentation names move between layers.
-		// Mounting requires both transport halves in the granted set (`read xd://`
-		// discovers, `write xd://<tool>` executes); explicit-list sessions granted
-		// `read` without `write` can use the device-only transport registered by
-		// createTools without surfacing it when no device needs it.
-		if (toolSession.xdev) {
+		// Tools run as commands inside the `bash` tool, so mounting engages only
+		// when `bash` starts enabled and a tool that can run them is still there.
+		const commandTransportActive =
+			toolSession.toolCommands !== undefined && commandHostAvailable() && initialToolNames.includes("bash");
+		if (toolSession.toolCommands) {
 			const topLevelToolNames: string[] = [];
 			const mountedNames: string[] = [];
 			for (const name of initialToolNames) {
 				const tool = toolRegistry.get(name);
 				const explicitlyRequested = presentationPinnedToolNames?.has(name) === true;
-				if (tool && xdevReadAvailable && xdevWriteAvailable && !explicitlyRequested && isMountableUnderXdev(tool))
+				if (tool && commandTransportActive && !explicitlyRequested && isMountableAsToolCommand(tool))
 					mountedNames.push(name);
 				else topLevelToolNames.push(name);
 			}
-			toolSession.xdev.mountedNames.clear();
-			for (const name of mountedNames) toolSession.xdev.mountedNames.add(name);
+			toolSession.toolCommands.mountedNames.clear();
+			for (const name of mountedNames) toolSession.toolCommands.mountedNames.add(name);
 			initialToolNames = topLevelToolNames;
-			const deviceTransportNeeded =
-				mountedNames.length > 0 ||
-				initialToolNames.some(name => toolRegistry.get(name)?.deferrable === true) ||
-				toolSession.getPlanModeState?.()?.enabled === true;
-			if (deviceTransportNeeded && xdevWriteAvailable && !initialToolNames.includes("write")) {
-				initialToolNames.push("write");
+		}
+		// Without the command transport, the special tools present top-level.
+		if (!commandTransportActive) {
+			const topLevelTools = initialToolNames.flatMap(name => {
+				const tool = toolRegistry.get(name);
+				return tool ? [tool] : [];
+			});
+			const planModeEnabled = toolSession.getPlanModeState?.()?.enabled === true;
+			for (const name of SPECIAL_TOOL_NAMES) {
+				if (toolRegistry.has(name) && specialToolApplies(name, { tools: topLevelTools, planModeEnabled })) {
+					initialToolNames.push(name);
+				}
 			}
 		}
 
@@ -5374,9 +5374,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// which restores it when chat mode is switched off.
 		let chatModeCodingTools: { enabled: string[]; mounted: string[] } | undefined;
 		if (chatMode) {
-			const mounted = toolSession.xdev ? [...toolSession.xdev.mountedNames] : [];
+			const mounted = toolSession.toolCommands ? [...toolSession.toolCommands.mountedNames] : [];
 			chatModeCodingTools = { enabled: [...new Set([...initialToolNames, ...mounted])], mounted };
-			toolSession.xdev?.mountedNames.clear();
+			toolSession.toolCommands?.mountedNames.clear();
 			initialToolNames = chatActiveToolNames({
 				granted: options.toolNames ? normalizeToolNames(options.toolNames) : [],
 				requireYield: options.requireYieldTool === true,
@@ -5395,7 +5395,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			rebuildSystemPrompt,
 			initialToolNames,
 			toolRegistry,
-			toolSession.xdev,
+			toolSession.toolCommands,
 		);
 
 		const promptTemplates = await promptTemplatesPromise;
@@ -5803,7 +5803,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return stream;
 			},
 			cursorExecHandlers,
-			getCursorTools: () => (toolSession.xdev ? listXdevTools(toolSession.xdev) : []),
+			getCursorTools: () => (toolSession.toolCommands ? listToolCommands(toolSession.toolCommands) : []),
 			transformToolCallArguments,
 			// A stray sloppy payload in plain text becomes a real edit tool call so
 			// the normal pipeline (validation, approval, rendering) executes it.
@@ -5835,8 +5835,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveDeviceTool,
-			suggestFallbackToolNames: suggestDeviceToolNames,
+			resolveFallbackTool: resolveToolCommandTool,
+			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing: intentTracingActive(settings),
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
 			pruneToolDescriptions: resolveInlineToolDescriptors(),
@@ -5861,6 +5861,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: undefined
 				: undefined,
 		});
+		agent.setStandbyTools(standbyTools(toolRegistry, initialToolNames));
 		// The main Agent's issued provider is available before AgentSession accounts
 		// for the finalized message, including errors synthesized after a stream throws.
 		agent.subscribe(event => {
@@ -5872,21 +5873,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequestProvider = undefined;
 				observedAttempt = undefined;
-			}
-		});
-		// Shell-like calls bound the windows in which scripts, formatters, and codegen changed
-		// files on this agent's behalf; selective commits match file ctimes against them, and the
-		// paths their scripts name against deleted files.
-		const shellCalls = new Map<string, Omit<CallRecord, "type" | "agent" | "parent" | "end">>();
-		agent.subscribe(event => {
-			if (event.type === "tool_execution_start") {
-				if (event.toolName !== "bash" && event.toolName !== "eval") return;
-				shellCalls.set(event.toolCallId, { tool: event.toolName, start: Date.now(), ...callDetails(event.args) });
-			} else if (event.type === "tool_execution_end") {
-				const call = shellCalls.get(event.toolCallId);
-				if (!call) return;
-				shellCalls.delete(event.toolCallId);
-				changeJournal()?.recordCall({ ...journalAgent, ...call, end: Date.now() });
 			}
 		});
 		// Catalog rows carry the registry settings' extended-window opt-ins; this
@@ -5930,7 +5916,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && options.modelRole) recordInitialModelChange(`${model.provider}/${model.id}`);
+			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
@@ -5938,7 +5924,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
-			if (model) recordInitialModelChange(`${model.provider}/${model.id}`);
+			if (model) recordInitialModelChange(formatModelStringWithRouting(model));
 			// AgentSession resolves policy against the final model. Persist its
 			// configured selector and provenance after construction, not this
 			// pre-policy provisional provider effort.
@@ -5971,10 +5957,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createAdvisorToolSession = (id = advisorAgentId(resolvedAgentId, "")): ToolSession => ({
 			...toolSession,
 			state: new ToolConversationState(),
-			// The primary may carry a dormant xd:// write transport. Advisors use
-			// their own configured tool slate, so a selected write is always full.
-			deviceOnlyWrite: undefined,
-			pendingFullWriteDescription: undefined,
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
 			get cwd() {
@@ -6001,10 +5983,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			queueServiceNotify: undefined,
 			getAgentId: () => id,
 			// The primary's availability signals are wrong for advisors: their tool
-			// slate is filtered separately at runtime (default read/grep/glob, no
-			// write transport), so xd:// devices are unreachable. Images are inlined,
+			// slate is filtered separately at runtime (default read/grep/glob), so
+			// they mount no tool commands. Images are inlined,
 			// and the provider boundary handles text-only advisor models.
-			xdev: undefined,
+			toolCommands: undefined,
 			// Each slate binds its own predicate in `create`. The primary's active
 			// set, and the callback that mutates it, are not advisor state.
 			isToolActive: undefined,
@@ -6253,6 +6235,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				: undefined,
 			scopedModels: options.scopedModels,
+			scopedModelsFromSettings: options.scopedModelsFromSettings,
 			inheritedSessionAgents: options.inheritedSessionAgents,
 			promptTemplates,
 			slashCommands,
@@ -6297,6 +6280,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? () => createVibeTools(toolSession)
 					: undefined,
 			builtInToolNames: builtInRegistryToolNames,
+			hasNativeTool: name => extensionRunner.hasNativeTool(name),
 			mcpManagerToolNames: initialMcpManagerToolNames,
 			pendingMcpToolNames,
 			settingsManagedTools: settingsGatedCustomEntries,
@@ -6310,20 +6294,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,
-			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
-			xdev: toolSession.xdev,
+			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
+			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,
-			ensureWriteRegistered,
-			isDeviceOnlyWrite: () => toolSession.deviceOnlyWrite === true,
-			setDeviceOnlyWrite: enabled => {
-				toolSession.deviceOnlyWrite = enabled ? true : undefined;
-			},
-			setPendingFullWriteDescription: enabled => {
-				toolSession.pendingFullWriteDescription = enabled ? true : undefined;
-			},
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,
 			toolUnavailableReasons,
@@ -6535,7 +6511,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const enabled = session.getEnabledToolNames();
 				const alreadyEnabled = enabled.includes(name);
 				const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
-				const mounted = session.getMountedXdevToolNames();
+				const mounted = session.getMountedToolCommandNames();
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
 				toolRegistry.set(name, liveTool);
 				builtInRegistryToolNames.delete(name);
@@ -6557,12 +6533,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (existingTool && !alreadyEnabled) return;
 					const shouldMount =
 						!explicitlyRequested &&
-						toolSession.xdev !== undefined &&
-						builtInRegistryToolNames.has("read") &&
-						builtInRegistryToolNames.has("write") &&
-						enabled.includes("read") &&
-						(enabled.includes("write") || toolSession.deviceOnlyWrite === true) &&
-						isMountableUnderXdev(liveTool);
+						toolSession.toolCommands !== undefined &&
+						commandHostAvailable() &&
+						enabled.includes("bash") &&
+						isMountableAsToolCommand(liveTool);
 					const nextMounted = shouldMount
 						? mounted.includes(name)
 							? mounted
@@ -6798,7 +6772,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (!suspendedToolNames.has(name)) continue;
 					await session.runToolRegistryMutation(async () => {
 						const enabledTools = session.getEnabledToolNames();
-						const mounted = session.getMountedXdevToolNames();
+						const mounted = session.getMountedToolCommandNames();
 						const native = nativeToolsByName.get(name);
 						session.setExtensionMCPTool(name, undefined);
 						if (native) {
@@ -7019,6 +6993,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cfgLspShared.listen(session, shared => sharedLsp.set(shared));
 			}
 		}
+		// Re-applied live on `mcp.shared` changes; attached servers stay where they
+		// are until they are reconnected.
+		if (sharedMcp && enableMCP) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
 
 		// Start LSP warmup in the background so startup does not block on language server initialization.
 		// With `lsp.lazy` (the default) the warmup is skipped: recognized servers are still discovered and

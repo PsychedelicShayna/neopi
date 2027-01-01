@@ -6,7 +6,7 @@ import type { ToolCatalogEntry } from "../tools/tool-catalog";
 // Navigation only. File settings are not evidence of what the session can invoke.
 const builtinLinks = {
 	read: "read.defaultLimit",
-	write: "tools.xdev",
+	write: "tools.commands",
 	bash: "bash.enabled",
 	edit: "edit.mode",
 	ast_grep: "astGrep.enabled",
@@ -52,7 +52,7 @@ export function settingsToolEntries(entries: readonly ToolCatalogEntry[]): Setti
 		const builtin = origin === "builtin";
 		const help = builtin ? BUILTIN_TOOL_HELP[name as BuiltinToolName]?.summary : undefined;
 		const source = t(`settings.tools.origin.${origin}`);
-		const key = `settings.tools.summary.${route === "device-write" ? "device_write" : name}`;
+		const key = `settings.tools.summary.${name}`;
 		const localized = builtin ? t(key) : undefined;
 		const summary =
 			localized && localized !== key
@@ -80,7 +80,7 @@ export function settingsToolEntries(entries: readonly ToolCatalogEntry[]): Setti
 						? "mcp.evalNamespaces"
 						: settingsManaged && Object.hasOwn(sdkLinks, name)
 							? sdkLinks[name]!
-							: "tools.xdev",
+							: "tools.commands",
 		};
 	});
 }

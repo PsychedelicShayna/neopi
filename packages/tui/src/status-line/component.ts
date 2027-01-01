@@ -29,6 +29,7 @@ import type {
 	StatusAccountIdentity as OAuthAccountIdentity,
 	StatusLineHost,
 	PromptCacheStatus,
+	SessionTreePosition,
 	StatusLineSession,
 } from "./host";
 import type { Editor } from "../components/editor";
@@ -81,26 +82,31 @@ export type StatusLineNativeAction =
 	| "status.context"
 	| "status.git"
 	| "status.cost"
+	| "status.usage"
 	| "status.path"
-	| "status.cache";
+	| "status.cache"
+	| "status.tree";
 
-/** Click action per native segment: quick model picker, `/context`, `/git`, `/usage`, the project directory, `/session`. */
+/** Click action per native segment: quick model picker, `/context`, `/git`, `/usage` (cost and the subscription limits), the project directory, `/session`, `/tree`. */
 const NATIVE_SEGMENT_ACTIONS: Partial<Record<string, StatusLineNativeAction>> = {
 	model: "status.model",
 	context_pct: "status.context",
 	context_total: "status.context",
 	git: "status.git",
 	cost: "status.cost",
+	usage: "status.usage",
 	path: "status.path",
 	cache: "status.cache",
+	tree: "status.tree",
 };
 
-/** Segments that outlast every other one as the native bar narrows (model, context, git branch). */
+/** Segments that outlast every other one as the native bar narrows (model, context, git branch, tree position). */
 const PINNED_NATIVE_SEGMENTS: Partial<Record<string, true>> = {
 	model: true,
 	context_pct: true,
 	context_total: true,
 	git: true,
+	tree: true,
 };
 const PINNED_NATIVE_PRIORITY = 1000;
 
@@ -493,6 +499,8 @@ class StatusLineExternalInputs {
 	isFastModeActive = false;
 	anthropicSlowModeLabel: string | undefined = undefined;
 	compactionSpeculation: unknown = undefined;
+	/** The session's tree position (stable identity while unchanged). */
+	treePosition: unknown = undefined;
 	/** The freshest running job widget's view (stable identity while its data is unchanged). */
 	jobWidgetRef: unknown = undefined;
 }
@@ -509,7 +517,9 @@ interface CachedStatusLine {
 	externalInputs: StatusLineExternalInputs;
 	/** `#statusLineClock` tick the content was drawn on. */
 	clockTick: number;
-	/** Wall-clock second of the last full build: every segment but the brand spinner changes only across seconds. */
+	/** Display bucket for the cumulative activity timer, which can advance within a spinner tick. */
+	timeSpentTick: number;
+	/** Wall-clock second of the last full build for the other time readouts. */
 	builtSecond: number;
 	/** The animating `pi` segment as drawn into `content` at `start`, when it appears there once and whole. */
 	brand: { ctx: SegmentContext; part: string; start: number } | undefined;
@@ -1202,8 +1212,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	 * session, including any in-flight window. Exposed for the segment
 	 * context builder; tests assert against this too.
 	 */
-	getActiveMs(): number {
-		return this.#meter().total();
+	getActiveMs(nowMs = Date.now()): number {
+		return this.#meter().total(nowMs);
 	}
 	/**
 	 * Elapsed ms of the currently-open active-processing window, or null when
@@ -2877,10 +2887,11 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			compactionSpeculation,
 			speculationBlinkOn: this.#speculationBlinkOn,
 			subagentCount: this.#subagentCount,
+			treePosition: this.#treePosition(),
 			// The tree total describes the main session; a focused subagent's
 			// view falls back to its own completed task results.
 			subagentTreeCost: this.#focusedAgentId ? 0 : this.#subagentTreeCost,
-			activeMs: this.getActiveMs(),
+			activeMs: this.getActiveMs(nowMs),
 			turnElapsedMs,
 			awaitingAnswer: this.#awaitingAnswer,
 			now: new Date(nowMs),
@@ -3061,7 +3072,17 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				? this.session.getAnthropicSlowModeLabel()
 				: undefined;
 		target.compactionSpeculation = this.session.compactionSpeculation;
+		target.treePosition = this.#treePosition();
 		target.jobWidgetRef = this.#latestJobWidget()?.view;
+	}
+
+	/**
+	 * The session's tree position for the `tree` segment; none while a subagent
+	 * is focused, as `/tree` acts on the main session.
+	 */
+	#treePosition(): SessionTreePosition | undefined {
+		if (this.#focusedAgentId !== undefined) return undefined;
+		return this.session.sessionManager?.getTreePosition?.();
 	}
 
 	/** The running job widget that saw data last; the ANSI jobs segment appends its glance. */
@@ -3122,6 +3143,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			left.isFastModeActive === right.isFastModeActive &&
 			left.anthropicSlowModeLabel === right.anthropicSlowModeLabel &&
 			left.compactionSpeculation === right.compactionSpeculation &&
+			left.treePosition === right.treePosition &&
 			left.jobWidgetRef === right.jobWidgetRef
 		);
 	}
@@ -3177,6 +3199,17 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#expireStaleVcsRender(nowMs);
 		const clockTick = this.#statusLineClock(nowMs, effectiveSettings);
 		const locale = getLocale();
+		const activeMs =
+			effectiveSettings.leftSegments.includes("time_spent") || effectiveSettings.rightSegments.includes("time_spent")
+				? this.getActiveMs(nowMs)
+				: 0;
+		// Match the visible timer: hidden below one second, then rounded tenths, then whole units.
+		const timeSpentTick =
+			activeMs < 1_000
+				? 0
+				: activeMs < 60_000
+					? Math.round(activeMs / 100) * 100
+					: Math.floor(activeMs / 1_000) * 1_000;
 
 		const cached = this.#statusLineRenderCache[layout];
 		if (
@@ -3184,6 +3217,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			cached.availableWidth === width &&
 			cached.renderRevision === this.#renderRevision &&
 			cached.inputRevision === this.#statusLineInputRevision &&
+			cached.timeSpentTick === timeSpentTick &&
 			cached.previewTitle === previewTitle &&
 			cached.locale === locale &&
 			this.#sameStatusLineExternalInputs(cached.externalInputs, externalInputs)
@@ -3212,6 +3246,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			locale,
 			externalInputs,
 			clockTick,
+			timeSpentTick,
 			builtSecond: Math.floor(nowMs / 1_000),
 			brand:
 				brand.ctx && brand.part && start >= 0 && content.indexOf(brand.part, start + 1) < 0
@@ -3224,10 +3259,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 
 	/**
 	 * Follow a spinner-rate clock tick by redrawing only the brand segment.
-	 * Within one wall-clock second the spinner glyph is the only thing on the
-	 * line that moves (time readouts change across seconds, a brand fade
-	 * recolors every frame), so a brand part of unchanged width drops into
-	 * the cached line at the same place: the layout around it cannot move.
+	 * Once the activity timer's display bucket has been checked, other time
+	 * readouts change across seconds and a brand fade recolors on every frame.
+	 * A brand part of unchanged width drops into the cached layout in place.
 	 * Returns undefined when that does not hold; the caller rebuilds then.
 	 */
 	#followBrandSpinner(cached: CachedStatusLine, clockTick: number, nowMs: number): CachedStatusLine | undefined {

@@ -128,7 +128,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	const session = {
 		...createSessionDefaults(),
 		sessionManager: { getCwd: () => process.cwd(), getArtifactsDir: () => null },
-		getMountedXdevToolNames: () => [],
+		getMountedToolCommandNames: () => [],
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
 		},

@@ -1,13 +1,12 @@
 /**
  * Issue #103: RPC plan mode. `set_mode` enters/leaves plan mode with the
  * interactive tool adjustments, `mode_changed` reports every transition, and
- * an `xd://propose` submission round-trips through
+ * a `propose` submission round-trips through
  * `plan_proposal_request`/`plan_proposal_response` (a control frame).
  * Issue #118: a proposal resolved without the host ends in exactly one
  * `plan_proposal_cancel`, and a late answer to it fails.
  *
- * The propose write needs a model turn, so these tests dispatch the device
- * directly against a real session in plan mode and capture the RPC output.
+ * Exercise the registered proposal tool against a real plan-mode session.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -21,12 +20,12 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { dispatchRpcControlFrame, type RpcInputFrameDeps } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { setRpcChatMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-chat-mode";
 import { RpcPlanModeController, RpcSetModeError } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-plan-mode";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { dispatchResolutionDevice } from "@oh-my-pi/pi-coding-agent/tools/resolve";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
+import { specialToolCommands } from "@oh-my-pi/pi-coding-agent/tools/resolve";
+import type { ToolSession, ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
@@ -83,37 +82,45 @@ describe("RPC plan mode", () => {
 		responses?: MockResponse[];
 		/** Persist sessions under this directory instead of in memory. */
 		sessionDir?: string;
-		xdev?: boolean;
+		commands?: boolean;
 	}) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled anthropic model to exist");
 		const readTool = makeTool("read");
-		// Stands in for the built-in write tool's `xd://propose` route, forwarding
-		// the tool call's abort signal like `XdProtocolHandler.write` does.
-		const writeTool: AgentTool = {
-			...makeTool("write"),
-			parameters: type({ path: "string", content: "string" }),
-			async execute(_toolCallId, params, signal) {
-				const { path, content } = params as { path: string; content: string };
-				if (path !== "xd://propose") return { content: [{ type: "text" as const, text: "ok" }] };
-				return (await dispatchResolutionDevice(created as unknown as ToolSession, "propose", content, signal))
-					.result;
-			},
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options?.settings });
+		const toolSession: ToolSession = {
+			cwd: authDir.path(),
+			hasUI: false,
+			settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			peekPlanProposalHandler: () => created.peekPlanProposalHandler(),
 		};
+		const proposeTool = specialToolCommands(toolSession).find(tool => tool.name === "propose")!;
+		const writeTool = makeTool("write");
+		const bashTool = options?.commands ? makeTool("bash") : undefined;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [readTool], messages: [] },
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: bashTool ? [readTool, bashTool] : [readTool],
+				messages: [],
+			},
 			streamFn: createMockModel({ responses: options?.responses ?? [] }).stream,
 		});
 		const registry = new Map<string, AgentTool>([
 			["read", readTool],
 			["write", writeTool],
+			["propose", proposeTool],
 		]);
-		const xdev: XdevState | undefined = options?.xdev
+		if (bashTool) registry.set("bash", bashTool);
+		const builtInToolNames = [...registry.keys()];
+		const toolCommands: ToolCommandState | undefined = options?.commands
 			? {
 					tools: registry,
 					mountedNames: new Set<string>(),
-					builtInNames: new Set(["read", "write"]),
+					builtInNames: new Set(builtInToolNames),
 					isActive: name => agent.state.tools.some(tool => tool.name === name),
 				}
 			: undefined;
@@ -122,12 +129,12 @@ describe("RPC plan mode", () => {
 			sessionManager: options?.sessionDir
 				? SessionManager.create(options.sessionDir, options.sessionDir)
 				: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options?.settings }),
+			settings,
 			modelRegistry,
 			toolRegistry: registry,
-			builtInToolNames: ["read", "write"],
+			builtInToolNames,
 			advisorTools: fixedAdvisorTools(),
-			xdev,
+			toolCommands,
 		});
 		const frames: Frame[] = [];
 		const planMode = new RpcPlanModeController(created, frame => frames.push(frame as Frame));
@@ -153,11 +160,7 @@ describe("RPC plan mode", () => {
 			});
 			await Bun.write(planPath, markdown);
 		};
-		/** Submit a plan the way a `write xd://propose` does. */
-		const propose = (title: string, signal?: AbortSignal) =>
-			dispatchResolutionDevice(created as unknown as ToolSession, "propose", title, signal).then(
-				dispatched => dispatched.result,
-			);
+		const propose = (title: string, signal?: AbortSignal) => proposeTool.execute("proposal", { title }, signal);
 		const modeEntries = () =>
 			created.sessionManager
 				.getEntries()
@@ -201,6 +204,58 @@ describe("RPC plan mode", () => {
 		};
 	}
 
+	it("submits edited local plan bytes without Bash and cancels exactly once on abort", async () => {
+		const { session: target } = await createAgentSession({
+			cwd: authDir.path(),
+			agentDir: authDir.path(),
+			sessionManager: SessionManager.inMemory(authDir.path()),
+			modelRegistry,
+			settings: Settings.isolated({ "edit.mode": "replace", "dev.autoqa": false }),
+			toolNames: ["read", "write", "edit"],
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			skills: [],
+			rules: [],
+		});
+		session = target;
+		const frames: Frame[] = [];
+		const abort = new AbortController();
+		controller = new RpcPlanModeController(target, frame => {
+			frames.push(frame as Frame);
+			if (frame.type === "plan_proposal_request") abort.abort();
+		});
+		const path = "local://integration-plan.md";
+		await controller.setMode("plan", path);
+		const active = (name: string) => {
+			const tool = target.agent.state.tools.find(candidate => candidate.name === name);
+			if (!tool) throw new Error(`Missing active tool: ${name}`);
+			return tool;
+		};
+		expect(target.getActiveToolNames()).not.toContain("bash");
+		await active("write").execute("draft", { path, content: "# Plan\n\nFirst draft.\n" });
+		await active("edit").execute("revise", { path, old_string: "First draft.", new_string: "Reviewed draft." });
+		await active("propose").execute("submit", { title: "integration" }, abort.signal);
+		const requests = frames.filter(frame => frame.type === "plan_proposal_request");
+		expect(requests).toEqual([
+			{
+				type: "plan_proposal_request",
+				id: expect.any(String),
+				title: "integration",
+				planFilePath: path,
+				planMarkdown: "# Plan\n\nReviewed draft.\n",
+			},
+		]);
+		expect(frames.filter(frame => frame.type === "plan_proposal_cancel")).toEqual([
+			{ type: "plan_proposal_cancel", id: requests[0].id, reason: "abort" },
+		]);
+		const id = requests[0].id;
+		if (typeof id !== "string") throw new Error("Missing proposal id");
+		controller.handleProposalResponse({ type: "plan_proposal_response", id, decision: "approve" });
+		expect(frames.at(-1)).toMatchObject({ id, success: false, code: "proposal_cancelled" });
+		expect(controller.state.mode).toBe("plan");
+	}, 60_000);
+
 	it("enters plan mode with the plan tools and leaves it restoring the previous tools", async () => {
 		const { session, planMode, frames, modeEntries } = setup();
 
@@ -210,7 +265,7 @@ describe("RPC plan mode", () => {
 			mode: "plan",
 			planMode: { planFilePath: "local://PLAN.md", workflow: "parallel" },
 		});
-		expect(session.getActiveToolNames()).toEqual(["read", "write"]);
+		expect(session.getActiveToolNames().sort()).toEqual(["propose", "read", "write"]);
 		expect(session.peekPlanProposalHandler()).toBeDefined();
 
 		const left = await planMode.setMode("default", undefined);
@@ -277,7 +332,7 @@ describe("RPC plan mode", () => {
 		expect(failure).toBeInstanceOf(Error);
 		expect(failure.message).toBe("credential removed");
 		expect(planMode.state.mode).toBe("plan");
-		expect(session.getActiveToolNames()).toEqual(["read", "write"]);
+		expect(session.getActiveToolNames().sort()).toEqual(["propose", "read", "write"]);
 		expect(session.model?.id).toBe("claude-sonnet-4-6");
 		expect(session.peekPlanProposalHandler()).toBeDefined();
 		expect(frames.filter(frame => frame.mode === "default")).toEqual([]);
@@ -303,7 +358,7 @@ describe("RPC plan mode", () => {
 
 		expect(failure.message).toBe("rebuild failed");
 		expect(planMode.state.mode).toBe("plan");
-		expect(session.getActiveToolNames()).toEqual(["read", "write"]);
+		expect(session.getActiveToolNames().sort()).toEqual(["propose", "read", "write"]);
 		expect(session.model?.id).toBe("claude-sonnet-4-6");
 		expect(session.peekPlanProposalHandler()).toBeDefined();
 
@@ -553,11 +608,11 @@ describe("RPC plan mode", () => {
 	});
 
 	it("restores a same-name host tool refresh when the plan is approved", async () => {
-		const { session, planMode, deps, writePlan, propose, waitForRequest } = setup({ xdev: true });
+		const { session, planMode, deps, writePlan, propose, waitForRequest } = setup({ commands: true });
 		await session.refreshRpcHostTools([makeTool("host_lookup")]);
-		await session.setActiveToolsByName(["read", "write", "host_lookup"]);
+		await session.setActiveToolsByName(["read", "write", "bash", "host_lookup"]);
 		await planMode.setMode("plan", undefined);
-		await session.setActiveToolsByName(["read", "write"]);
+		await session.setActiveToolsByName(["read", "write", "bash"]);
 		await session.refreshRpcHostTools([
 			{ ...makeTool("host_lookup"), description: "Updated lookup", loadMode: "discoverable" },
 		]);
@@ -570,30 +625,30 @@ describe("RPC plan mode", () => {
 		await submission;
 		expect(session.getEnabledToolNames()).toContain("host_lookup");
 		expect(session.getToolByName("host_lookup")?.description).toBe("Updated lookup");
-		expect(session.getMountedXdevToolNames()).toContain("host_lookup");
+		expect(session.getMountedToolCommandNames()).toContain("host_lookup");
 		expect(session.getActiveToolNames()).not.toContain("host_lookup");
 	});
 
 	it("remounts a top-level host tool refreshed as discoverable while planning", async () => {
-		const { session, planMode } = setup({ xdev: true });
+		const { session, planMode } = setup({ commands: true });
 		await session.refreshRpcHostTools([makeTool("host_lookup")]);
-		await session.setActiveToolsByName(["read", "write", "host_lookup"]);
+		await session.setActiveToolsByName(["read", "write", "bash", "host_lookup"]);
 		await planMode.setMode("plan", undefined);
-		await session.setActiveToolsByName(["read", "write"]);
+		await session.setActiveToolsByName(["read", "write", "bash"]);
 		await session.refreshRpcHostTools([{ ...makeTool("host_lookup"), loadMode: "discoverable" }]);
 		await planMode.setMode("default", undefined);
 
 		expect(session.getEnabledToolNames()).toContain("host_lookup");
-		expect(session.getMountedXdevToolNames()).toContain("host_lookup");
+		expect(session.getMountedToolCommandNames()).toContain("host_lookup");
 		expect(session.getActiveToolNames()).not.toContain("host_lookup");
 	});
 
 	it("restores a deliberately pinned discoverable host tool after plan exit", async () => {
-		const { session, planMode } = setup({ xdev: true });
+		const { session, planMode } = setup({ commands: true });
 		await session.refreshRpcHostTools([{ ...makeTool("host_lookup"), loadMode: "discoverable" }]);
-		await session.setActiveToolPresentation(["read", "write", "host_lookup"], ["host_lookup"]);
-		expect(session.getMountedXdevToolNames()).toContain("host_lookup");
-		await session.setActiveToolPresentation(["read", "write", "host_lookup"], []);
+		await session.setActiveToolPresentation(["read", "write", "bash", "host_lookup"], ["host_lookup"]);
+		expect(session.getMountedToolCommandNames()).toContain("host_lookup");
+		await session.setActiveToolPresentation(["read", "write", "bash", "host_lookup"], []);
 		expect(session.getActiveToolNames()).toContain("host_lookup");
 
 		await planMode.setMode("plan", undefined);
@@ -601,7 +656,7 @@ describe("RPC plan mode", () => {
 
 		expect(session.getEnabledToolNames()).toContain("host_lookup");
 		expect(session.getActiveToolNames()).toContain("host_lookup");
-		expect(session.getMountedXdevToolNames()).not.toContain("host_lookup");
+		expect(session.getMountedToolCommandNames()).not.toContain("host_lookup");
 	});
 
 	it("refine: feedback reaches the tool result and plan mode stays on", async () => {
@@ -639,7 +694,7 @@ describe("RPC plan mode", () => {
 		it(`${path} during the proposing turn cancels the proposal once; a late answer errors`, async () => {
 			const { session, planMode, writePlan, waitForRequest, cancels, respond, cancelledError } = setup({
 				responses: [
-					{ content: [{ type: "toolCall", name: "write", arguments: { path: "xd://propose", content: "demo" } }] },
+					{ content: [{ type: "toolCall", name: "propose", arguments: { title: "demo" } }] },
 					{ content: ["done"] },
 				],
 			});
@@ -743,7 +798,7 @@ describe("RPC plan mode", () => {
 			mode: "plan",
 			planMode: { planFilePath: "local://demo-plan.md", workflow: "iterative" },
 		});
-		// Upstream 3b80c09933 makes xd://propose work without a host handler.
+		// A plan without an RPC reviewer uses the session’s local review handler.
 		expect(session.peekPlanProposalHandler()).toBeDefined();
 		expect(await propose("demo")).toEqual({
 			content: [{ type: "text", text: "Plan ready for review." }],

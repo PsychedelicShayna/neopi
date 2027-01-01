@@ -1,9 +1,9 @@
 import { scheduler } from "node:timers/promises";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { getOAuthProvider, normalizeOAuthCredentialExpiry, refreshOAuthToken } from "../registry/oauth";
+import { normalizeOAuthCredentialExpiry, refreshProviderOAuthToken } from "../registry/oauth";
 import { cursorRefreshDisabledCause } from "../registry/oauth/cursor";
-import type { OAuthCredentials, OAuthProvider } from "../registry/oauth/types";
+import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
 import { authCredentialEquals, type CredentialPool, credentialDisabledEvent, redactCredentialForWire } from "./pool";
@@ -1225,15 +1225,7 @@ export class OAuthRefresher {
 			if (overrideRefresh && credentialId !== undefined) {
 				return overrideRefresh(provider, credentialId, credential, signal, reason, rejectedAccess);
 			}
-			const customProvider = getOAuthProvider(provider);
-			if (!customProvider) return refreshOAuthToken(provider as OAuthProvider, credential, signal, reason);
-			if (!customProvider.refreshToken) {
-				throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {
-					kind: "configuration",
-					provider,
-				});
-			}
-			return customProvider.refreshToken(credential, signal, reason);
+			return refreshProviderOAuthToken(provider, credential, signal, reason);
 		});
 		// Stop awaiting after `timeoutMs` or on `signal`. Leased exchanges pass no
 		// timeout: `refreshStored` stops its caller waiting without dropping the

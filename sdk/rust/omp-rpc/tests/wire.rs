@@ -17,7 +17,7 @@ fn unknown_notification_keeps_raw_json() {
 
 #[test]
 fn subagent_event_routes_nested_session_event() {
-	let raw = json!({"type": "subagent_event", "payload": {"id": "sa_1", "event": {"type": "agent_start"}}});
+	let raw = json!({"type": "subagent_event", "payload": {"id": "sa_1", "runToken": "worker-1", "owned": true, "event": {"type": "agent_start"}}});
 	let RpcNotification::SubagentEvent(event) = notification(raw.clone()).unwrap() else {
 		panic!("not a subagent_event")
 	};
@@ -76,7 +76,7 @@ fn open_record_keeps_unknown_keys_and_tolerates_missing_fields() {
 
 #[test]
 fn unknown_fallback_field_keeps_raw_event() {
-	let raw = json!({"type": "subagent_event", "payload": {"id": "sa_1", "event": {"type": "from_the_future", "n": 1}}});
+	let raw = json!({"type": "subagent_event", "payload": {"id": "sa_1", "runToken": "worker-1", "owned": true, "event": {"type": "from_the_future", "n": 1}}});
 	let RpcNotification::SubagentEvent(event) = notification(raw.clone()).unwrap() else {
 		panic!("frame failed")
 	};
@@ -86,7 +86,7 @@ fn unknown_fallback_field_keeps_raw_event() {
 	assert_eq!(inner, &raw["payload"]["event"]);
 	assert!(error.contains("from_the_future"), "{error}");
 	// A known type with a bad payload degrades the same way.
-	let bad = json!({"type": "subagent_event", "payload": {"id": "sa_1", "event": {"type": "goal_updated"}}});
+	let bad = json!({"type": "subagent_event", "payload": {"id": "sa_1", "runToken": "worker-1", "owned": true, "event": {"type": "goal_updated"}}});
 	let RpcNotification::SubagentEvent(event) = notification(bad).unwrap() else {
 		panic!("frame failed")
 	};
@@ -101,15 +101,15 @@ fn unknown_fallback_field_keeps_raw_event() {
 #[test]
 fn scalar_or_array_field_accepts_bare_scalar() {
 	let state: SessionState =
-		serde_json::from_value(json!({"sessionId": "s", "systemPrompt": "one"})).unwrap();
+		serde_json::from_value(json!({"sessionId": "s", "chatMode":"off","mode":"default","chronicler":{"status":"off"}, "systemPrompt": "one"})).unwrap();
 	assert_eq!(state.system_prompt, ["one"]);
 	let state: SessionState =
-		serde_json::from_value(json!({"sessionId": "s", "systemPrompt": ["a", "b"]})).unwrap();
+		serde_json::from_value(json!({"sessionId": "s", "chatMode":"off","mode":"default","chronicler":{"status":"off"}, "systemPrompt": ["a", "b"]})).unwrap();
 	assert_eq!(state.system_prompt, ["a", "b"]);
-	let state: SessionState = serde_json::from_value(json!({"sessionId": "s"})).unwrap();
+	let state: SessionState = serde_json::from_value(json!({"sessionId": "s", "chatMode":"off","mode":"default","chronicler":{"status":"off"}})).unwrap();
 	assert!(state.system_prompt.is_empty());
 	assert!(
-		serde_json::from_value::<SessionState>(json!({"sessionId": "s", "systemPrompt": 3})).is_err()
+		serde_json::from_value::<SessionState>(json!({"sessionId": "s", "chatMode":"off","mode":"default","chronicler":{"status":"off"}, "systemPrompt": 3})).is_err()
 	);
 }
 
@@ -125,7 +125,7 @@ fn message_content_alias_is_untagged() {
 #[test]
 fn closed_record_missing_required_field_fails() {
 	let error = serde_json::from_value::<RpcNotification>(
-		json!({"type": "subagent_event", "payload": {"id": "x"}}),
+		json!({"type": "subagent_event", "payload": {"id": "x", "runToken": "worker-1", "owned": true}}),
 	)
 	.unwrap_err();
 	assert!(error.to_string().contains("event"), "{error}");
@@ -142,7 +142,7 @@ fn defaulted_field_takes_default_when_absent() {
 	.unwrap();
 	assert_eq!(usage.reasoning, 0);
 	let state: SessionState =
-		serde_json::from_value(json!({"sessionId": "s"})).unwrap_or_else(|error| panic!("{error}"));
+		serde_json::from_value(json!({"sessionId": "s", "chatMode":"off","mode":"default","chronicler":{"status":"off"}})).unwrap_or_else(|error| panic!("{error}"));
 	assert_eq!(state.steering_mode, QueueMode::OneAtATime);
 	assert!(!state.is_streaming);
 	assert_eq!(state.goal, None);
@@ -165,7 +165,7 @@ fn command_encoding() {
 	assert_eq!(frame, json!({"id": "req_1", "type": "get_entries"}));
 	let frame = encode_command("req_2", &SetEventFilterCommand { events: None }).unwrap();
 	assert_eq!(frame, json!({"id": "req_2", "type": "set_event_filter", "events": null}));
-	let frame = encode_command("req_3", &GetStateCommand {}).unwrap();
+	let frame = encode_command("req_3", &GetStateCommand::default()).unwrap();
 	assert_eq!(frame, json!({"id": "req_3", "type": "get_state"}));
 	let goal = GoalCommand {
 		op:           GoalOp::Create,
@@ -198,5 +198,7 @@ fn result_unwrap_and_nullable() {
 	assert_eq!(CycleModelCommand::decode(None).unwrap(), None);
 	assert_eq!(CycleModelCommand::decode(Some(Value::Null)).unwrap(), None);
 	assert!(CancelSubagentCommand::decode(None).is_err());
-	assert!(<SteerCommand as Command>::decode(None).is_ok());
+	assert!(<SteerCommand as Command>::decode(None).is_err());
+	let queued = <SteerCommand as Command>::decode(Some(json!({"userEntryId": "entry-1"}))).unwrap();
+	assert_eq!(queued.user_entry_id, "entry-1");
 }

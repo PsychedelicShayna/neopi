@@ -1,4 +1,5 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
+import * as fs from "node:fs/promises";
 import { clearSubmittedText } from "./helpers/draft";
 import { type AutocompleteItem, Spacer } from "@oh-my-pi/pi-tui";
 import { APP_NAME, formatAge, getAgentDir } from "@oh-my-pi/pi-utils";
@@ -1230,6 +1231,15 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				}
 				await copyToClipboard(link.href);
 				runtime.ctx.showStatus(t("commands.collaboration.linkCopied"));
+				clearSubmittedText(runtime);
+				return;
+			}
+			if (arg === "local") {
+				// Created first, so the copied path is one to cd into or drop files in.
+				const localRoot = runtime.ctx.session.localRoot;
+				await fs.mkdir(localRoot, { recursive: true });
+				await copyToClipboard(localRoot);
+				runtime.ctx.showStatus(t("commands.collaboration.localCopied", { path: shortenPath(localRoot) }));
 				clearSubmittedText(runtime);
 				return;
 			}

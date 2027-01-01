@@ -254,7 +254,7 @@ import asset236 from "./system/judgment-local.md" with { type: "text" };
 import asset237 from "./system/length-stop-retry.md" with { type: "text" };
 import asset238 from "./system/malformed-function-call-retry.md" with { type: "text" };
 import asset239 from "./system/manual-continue.md" with { type: "text" };
-import asset240 from "./system/mcp-xdev-guidance.md" with { type: "text" };
+import asset240 from "./system/mcp-tool-command-guidance.md" with { type: "text" };
 import asset241 from "./system/memory-consolidation-system.md" with { type: "text" };
 import asset242 from "./system/memory-extraction-system.md" with { type: "text" };
 import asset243 from "./system/memory-recall-changes.md" with { type: "text" };
@@ -282,7 +282,7 @@ import asset264 from "./system/prewalk-handoff.md" with { type: "text" };
 import asset265 from "./system/prewalk-plan.md" with { type: "text" };
 import asset266 from "./system/project-prompt.md" with { type: "text" };
 import asset267 from "./system/recap-user.md" with { type: "text" };
-import asset268 from "./system/resolve-device-reminder.md" with { type: "text" };
+import asset268 from "./system/resolve-reminder.md" with { type: "text" };
 import asset269 from "./system/rewind-report.md" with { type: "text" };
 import asset270 from "./system/session-agent-notice.md" with { type: "text" };
 import asset271 from "./system/session-stop-blocked.md" with { type: "text" };
@@ -321,7 +321,7 @@ import asset303 from "./system/video-attachment.md" with { type: "text" };
 import asset304 from "./system/web-search.md" with { type: "text" };
 import asset305 from "./system/workflow-notice.md" with { type: "text" };
 import asset306 from "./system/x-read.md" with { type: "text" };
-import asset307 from "./system/xdev-mount-notice.md" with { type: "text" };
+import asset307 from "./system/tool-command-mount-notice.md" with { type: "text" };
 import asset308 from "./tools/agent-url-progress.md" with { type: "text" };
 import asset309 from "./tools/agent-url-superseded.md" with { type: "text" };
 import asset310 from "./tools/approve.md" with { type: "text" };
@@ -394,13 +394,13 @@ import asset378 from "./tools/wait.md" with { type: "text" };
 import asset379 from "./tools/web-search.md" with { type: "text" };
 import asset380 from "./tools/workpool-batch.md" with { type: "text" };
 import asset381 from "./tools/workpool-turn-result.md" with { type: "text" };
-import asset382 from "./tools/write-device-only.md" with { type: "text" };
 import asset383 from "./tools/write.md" with { type: "text" };
 import asset384 from "./tools/yield.md" with { type: "text" };
 import asset385 from "../work-contracts/block.md" with { type: "text" };
 import asset386 from "../work-contracts/tool.md" with { type: "text" };
 import asset387 from "./system/chillax-notice.md" with { type: "text" };
 import asset388 from "./system/skill-notice.md" with { type: "text" };
+import waitIdleFork from "./tools/wait-idle-fork.md" with { type: "text" };
 import asset389 from "./tools/wait-idle.md" with { type: "text" };
 import ircGroupAdded from "./system/irc-group-added.md" with { type: "text" };
 import ircGroupMessage from "./system/irc-group-message.md" with { type: "text" };
@@ -2102,8 +2102,16 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "frameCount", type: "number", required: true, resolution: "session-dependent" },
 			{ path: "multipleFrames", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "docColumns", type: "boolean", required: true, resolution: "session-dependent" },
-			{ path: "cols", type: "string | number", required: true, resolution: "session-dependent" },
-			{ path: "rows", type: "number", required: true, resolution: "session-dependent" },
+			{
+				path: "grids",
+				type: "object[]",
+				required: true,
+				resolution: "session-dependent",
+				children: [
+					{ path: "cols", type: "number", required: true, resolution: "session-dependent" },
+					{ path: "rows", type: "number", required: true, resolution: "session-dependent" },
+				],
+			},
 			{ path: "sentenceInk", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "stopwordDimmed", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "lineRepeated", type: "boolean", required: true, resolution: "session-dependent" },
@@ -2116,8 +2124,10 @@ export const promptAssets: readonly PromptAsset[] = [
 			frameCount: 2,
 			multipleFrames: true,
 			docColumns: true,
-			cols: "Example cols",
-			rows: 2,
+			grids: [
+				{ cols: 80, rows: 40 },
+				{ cols: 100, rows: 60 },
+			],
 			sentenceInk: true,
 			stopwordDimmed: true,
 			lineRepeated: true,
@@ -5512,8 +5522,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset219,
 		scope: "feature:system/computer-use",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [{ path: "ompTakeover", type: "boolean", required: true, resolution: "session-dependent" }],
+		fixture: { ompTakeover: false },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/computer-use.md",
 			"packages/coding-agent/src/tools/computer.ts",
@@ -5912,10 +5922,10 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
-		id: "system/mcp-xdev-guidance.md",
-		relPath: "system/mcp-xdev-guidance.md",
+		id: "system/mcp-tool-command-guidance.md",
+		relPath: "system/mcp-tool-command-guidance.md",
 		bundled: asset240,
-		scope: "feature:system/mcp-xdev-guidance",
+		scope: "feature:system/mcp-tool-command-guidance",
 		group: "core",
 		keys: [
 			{
@@ -5930,15 +5940,15 @@ export const promptAssets: readonly PromptAsset[] = [
 				],
 			},
 			{ path: "hasCatalogOnlyTools", type: "boolean", required: true, resolution: "session-dependent" },
-			{ path: "hasOmittedTools", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "hasOmittedTools", type: "boolean", required: true, resolution: "session-dependent" },
 		],
 		fixture: {
 			tools: [{ mcpToolName: "Example mcpToolName", path: "/workspace/example", summary: "Example summary" }],
 			hasCatalogOnlyTools: true,
-			hasOmittedTools: "Example hasOmittedTools",
+			hasOmittedTools: true,
 		},
 		consumerHints: [
-			"packages/coding-agent/src/prompts/system/mcp-xdev-guidance.md",
+			"packages/coding-agent/src/prompts/system/mcp-tool-command-guidance.md",
 			"packages/coding-agent/src/sdk.ts",
 		],
 	},
@@ -6147,6 +6157,8 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "planFilePath", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "planExists", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "askToolName", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "bashToolName", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "proposeIsCommand", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "writeToolName", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "editToolName", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "askAvailable", type: "boolean", required: true, resolution: "session-dependent" },
@@ -6160,6 +6172,8 @@ export const promptAssets: readonly PromptAsset[] = [
 			planFilePath: "/workspace/example",
 			planExists: "Example planExists",
 			askToolName: "Example askToolName",
+			bashToolName: "bash",
+			proposeIsCommand: true,
 			writeToolName: "Example writeToolName",
 			editToolName: "Example editToolName",
 			askAvailable: true,
@@ -6247,9 +6261,10 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: [
 			{ path: "askToolName", type: "string", required: true, resolution: "session-dependent" },
-			{ path: "writeToolName", type: "string", resolution: "session-dependent" },
+			{ path: "bashToolName", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "proposeIsCommand", type: "boolean", required: true, resolution: "session-dependent" },
 		],
-		fixture: { askToolName: "Example askToolName", writeToolName: "Example writeToolName" },
+		fixture: { askToolName: "ask", bashToolName: "bash", proposeIsCommand: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/plan-mode-tool-decision-reminder.md",
 			"packages/coding-agent/src/session/agent-session.ts",
@@ -6396,15 +6411,19 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
-		id: "system/resolve-device-reminder.md",
-		relPath: "system/resolve-device-reminder.md",
+		id: "system/resolve-reminder.md",
+		relPath: "system/resolve-reminder.md",
 		bundled: asset268,
-		scope: "feature:system/resolve-device-reminder",
+		scope: "feature:system/resolve-reminder",
 		group: "core",
-		keys: [{ path: "toolName", type: "string", required: true, resolution: "session-dependent" }],
-		fixture: { toolName: "Example toolName" },
+		keys: [
+			{ path: "toolName", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "isCommand", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "bashToolName", type: "string", required: true, resolution: "session-dependent" },
+		],
+		fixture: { toolName: "edit", isCommand: true, bashToolName: "bash" },
 		consumerHints: [
-			"packages/coding-agent/src/prompts/system/resolve-device-reminder.md",
+			"packages/coding-agent/src/prompts/system/resolve-reminder.md",
 			"packages/coding-agent/src/tools/resolve.ts",
 		],
 	},
@@ -7187,10 +7206,10 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
-		id: "system/xdev-mount-notice.md",
-		relPath: "system/xdev-mount-notice.md",
+		id: "system/tool-command-mount-notice.md",
+		relPath: "system/tool-command-mount-notice.md",
 		bundled: asset307,
-		scope: "feature:system/xdev-mount-notice",
+		scope: "feature:system/tool-command-mount-notice",
 		group: "core",
 		keys: [
 			{
@@ -7218,7 +7237,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			docs: "Example docs",
 		},
 		consumerHints: [
-			"packages/coding-agent/src/prompts/system/xdev-mount-notice.md",
+			"packages/coding-agent/src/prompts/system/tool-command-mount-notice.md",
 			"packages/coding-agent/src/session/session-tools.ts",
 		],
 	},
@@ -7568,8 +7587,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset325,
 		scope: "tool:computer",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [{ path: "ompTakeover", type: "boolean", required: true, resolution: "session-dependent" }],
+		fixture: { ompTakeover: false },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/computer.md",
 			"packages/coding-agent/src/tools/computer/prelude-definition.ts",
@@ -8172,9 +8191,10 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: [
 			{ path: "IS_HL_MODE", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "HAS_LINE_NUMBERS", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "BINARY_VIEWS", type: "boolean", required: true, resolution: "session-dependent" },
 		],
-		fixture: { IS_HL_MODE: true, BINARY_VIEWS: true },
+		fixture: { IS_HL_MODE: true, HAS_LINE_NUMBERS: true, BINARY_VIEWS: true },
 		consumerHints: ["packages/coding-agent/src/prompts/tools/read.md", "packages/coding-agent/src/tools/read.ts"],
 	},
 	{
@@ -8785,6 +8805,19 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
+		id: "tools/wait-idle-fork.md",
+		relPath: "tools/wait-idle-fork.md",
+		bundled: waitIdleFork,
+		scope: "tool:wait",
+		group: "core",
+		keys: [{ path: "waited", type: "string", required: true, resolution: "session-dependent" }],
+		fixture: { waited: "15s" },
+		consumerHints: [
+			"packages/coding-agent/src/prompts/tools/wait-idle-fork.md",
+			"packages/coding-agent/src/tools/wait.ts",
+		],
+	},
+	{
 		id: "tools/wait-idle.md",
 		relPath: "tools/wait-idle.md",
 		bundled: asset389,
@@ -8896,19 +8929,6 @@ export const promptAssets: readonly PromptAsset[] = [
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/workpool-turn-result.md",
 			"packages/coding-agent/src/task/workpool.ts",
-		],
-	},
-	{
-		id: "tools/write-device-only.md",
-		relPath: "tools/write-device-only.md",
-		bundled: asset382,
-		scope: "tool:write-device-only",
-		group: "core",
-		keys: [],
-		fixture: {},
-		consumerHints: [
-			"packages/coding-agent/src/prompts/tools/write-device-only.md",
-			"packages/coding-agent/src/tools/write.ts",
 		],
 	},
 	{

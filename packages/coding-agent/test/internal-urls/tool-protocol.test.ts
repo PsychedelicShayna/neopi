@@ -4,7 +4,8 @@ import { normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { createXdevState, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createToolCommandState, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { dispatchToolCommand, listToolCommands } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { cfgToolsIntentTracing } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -49,7 +50,7 @@ function fixture() {
 		isToolActive: name => active.has(name),
 		getEnabledToolNames: () => [...enabled],
 	};
-	session.xdev = createXdevState(session, tools, new Set(tools.keys()), new Set([device.name]));
+	session.toolCommands = createToolCommandState(session, tools, new Set(tools.keys()), new Set([device.name]));
 	return { session, tools, active, enabled, device, counts: () => ({ executed, approvals }) };
 }
 
@@ -111,11 +112,11 @@ describe("tool:// enabled catalog", () => {
 		expect(schemaFromDocs(String(resource.content))).toEqual(toolWireSchema(replacement));
 	});
 
-	it("works without XD enabled and falls back to active plus mounted names for factory consumers", async () => {
+	it("falls back to active plus mounted names, or just active tools when commands are off", async () => {
 		const { session } = fixture();
 		session.getEnabledToolNames = undefined;
 		expect(listEnabledTools(session).map(tool => tool.name)).toEqual(["read", "checkpoint", "grep"]);
-		session.xdev = undefined;
+		session.toolCommands = undefined;
 		expect(listEnabledTools(session).map(tool => tool.name)).toEqual(["read", "grep"]);
 		expect((await new InternalUrlRouter().resolve("tool://grep", { session })).content).toContain("Summary for grep");
 	});
@@ -141,14 +142,12 @@ describe("tool:// enabled catalog", () => {
 		expect(counts()).toEqual({ executed: 0, approvals: 0 });
 	});
 
-	it("keeps XD mounted-only listing and existing invocation behavior", async () => {
+	it("lists only mounted commands and executes the selected tool exactly once", async () => {
 		const { session, counts } = fixture();
-		const router = new InternalUrlRouter();
-		const listing = await router.resolve("xd://", { session });
-		expect(listing.content).toContain("1 mounted tool devices");
-		expect(listing.content).toContain("xd://checkpoint");
-		expect(listing.content).not.toContain("xd://grep");
-		await router.write("xd://checkpoint", '{"path":"notes.txt"}', { session, toolCall: { id: "device-call" } });
+		const commands = session.toolCommands!;
+		expect(listToolCommands(commands).map(tool => tool.name)).toEqual(["checkpoint"]);
+		const { result } = await dispatchToolCommand(commands, "checkpoint", { path: "notes.txt" }, "command-call");
+		expect(result.content).toEqual([{ type: "text", text: "invoked" }]);
 		expect(counts().executed).toBe(1);
 	});
 

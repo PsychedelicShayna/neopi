@@ -36,9 +36,11 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import { fingerprintCredential } from "@oh-my-pi/pi-ai/auth/credential-binding";
 import type { AuthGatewaySelectionPolicy } from "@oh-my-pi/pi-ai/auth-gateway";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { APP_NAME, getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
@@ -204,6 +206,24 @@ export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null
 		}
 	});
 	return promise;
+}
+
+/**
+ * Where `provider`'s (credential-store id) logins are stored, for the "Credentials saved to …" /
+ * "Credential removed from …" lines after login and logout: the auth broker, or this machine's
+ * agent.db without a broker or for a provider the broker would not serve (see `HybridAuthCredentialStore`).
+ */
+export async function credentialStoreLabel(provider: string): Promise<string> {
+	const broker = await resolveAuthBrokerConfig();
+	if (!broker) return getAgentDbPath();
+	const local = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	try {
+		return local.listBrokerLocalProviders().includes(provider)
+			? getAgentDbPath()
+			: t("cli.commands.login.broker_label", { url: broker.url });
+	} finally {
+		local.close();
+	}
 }
 
 /** Settings a long-lived auth storage follows (see {@link createAuthStorageSettingsSync}). */

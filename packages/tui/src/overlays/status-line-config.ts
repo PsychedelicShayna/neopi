@@ -147,6 +147,9 @@ const SEGMENT_DESCRIPTIONS: Record<BuiltinStatusLineSegmentId, string> = {
 	get context_bar() {
 		return t("overlays.status_line_config.desc_context_bar");
 	},
+	get tree() {
+		return t("overlays.status_line_config.desc_tree");
+	},
 	get time_spent() {
 		return t("overlays.status_line_config.desc_time_spent");
 	},

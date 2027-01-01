@@ -1169,6 +1169,10 @@ export class LiveSessionController {
 			// A provider continuation still belongs to the current handoff, not its prior stop.
 			this.#completedResponse = undefined;
 			this.#awaitingDelegatedResponse = false;
+			if (this.#answeredAtPause) {
+				this.#answeredAtPause = false;
+				this.#refreshAudioPhase();
+			}
 		}
 		if (
 			event.type === "message_start" &&
@@ -1261,8 +1265,10 @@ export class LiveSessionController {
 			event.type === "agent_pause" ? { isTerminal: false, hasFinalResponse: event.hasFinalResponse } : {},
 		);
 		if (!relay) return;
-		this.#appendFinalResponse(event.messages, { closeDelegation });
+		// Keep the route for later results without showing an answered call as
+		// still working. The next assistant turn can resume that same route.
 		this.#answeredAtPause = !closeDelegation;
+		this.#appendFinalResponse(event.messages, { closeDelegation });
 		this.#completedResponse = undefined;
 	}
 
@@ -2406,7 +2412,7 @@ export class LiveSessionController {
 		if (this.#stopped) return;
 		if (this.#muted) {
 			this.#emitPhase("muted");
-		} else if (this.#activeDelegationId || this.#pendingDelegation) {
+		} else if ((this.#activeDelegationId && !this.#answeredAtPause) || this.#pendingDelegation) {
 			this.#emitPhase("working");
 		} else if (this.#outputActivity.active) {
 			this.#emitPhase("speaking");

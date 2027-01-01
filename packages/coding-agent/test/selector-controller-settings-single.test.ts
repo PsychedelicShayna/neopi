@@ -5,7 +5,10 @@ import * as path from "node:path";
 import { getAgentDir, logger } from "@oh-my-pi/pi-utils";
 import { resetSettingsForTest, Settings, type SettingsScope } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgSessionModelPicker } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import type { Extension, TodoBackendDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
 import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { ModelPickerRegistry } from "@oh-my-pi/pi-tui/overlays/model-picker";
@@ -1288,6 +1291,66 @@ describe("single-instance menus", () => {
 		expect(broadcast).not.toHaveBeenCalled();
 		expect(await callbacks?.onApply?.("global")).toBe("Applied to 2 sessions; 1 need restart/upgrade; 1 failed");
 		expect(broadcast).toHaveBeenCalledWith("global", ctx.sessionManager.getCwd());
+	});
+
+	it("offers Native, then each todo backend under its label (or its id) with its description, once startup-deferred extensions have bound", async () => {
+		spyOn(themeModule, "getAvailableThemes").mockResolvedValue(["dark"]);
+		const opened = Promise.withResolvers<Component>();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.registerTodoBackend({ id: "tracker", label: "Tracker", description: "Mirrors todos", replace() {} });
+				pi.registerTodoBackend({ id: "plain", replace() {} });
+			},
+			process.cwd(),
+			new EventBus(),
+			new ExtensionRuntime(),
+		);
+		// The extension is startup-deferred: its backends register only when the session binds it.
+		const backends = new Map<string, { extension: Extension; definition: TodoBackendDefinition }>();
+		let pending = true;
+		const ctx = createInteractiveModeContext({
+			session: {
+				getAvailableThinkingLevels: () => [],
+				getAvailableModels: () => [],
+				extensionRunner: { getTodoBackends: () => backends },
+				get hasPendingDeferredExtensions() {
+					return pending;
+				},
+				loadDeferredExtensions: async () => {
+					for (const [id, definition] of extension.todoBackends ?? []) backends.set(id, { extension, definition });
+					pending = false;
+				},
+			},
+			ui: {
+				showOverlay: (component: Component, _options?: OverlayOptions): OverlayHandle => {
+					opened.resolve(component);
+					return { hide: () => {}, setHidden: () => {}, isHidden: () => false };
+				},
+				setFocus: () => {},
+			},
+		});
+
+		new SelectorController(ctx).showSettingsSelector();
+		const settings = await opened.promise;
+		if (!(settings instanceof settingsSelector.SettingsSelectorComponent))
+			throw new Error("the settings menu did not open");
+		settings.handleNativeEvent({ type: "action", key: "", act: "page", value: "tools", mods: [] });
+		const page = settings.describe({
+			cols: 120,
+			reduceMotion: false,
+			dark: true,
+			supports: () => true,
+			feature: () => true,
+		});
+		if (page.k !== "prefs" || !page.p) throw new Error(`described ${page.k}, not prefs`);
+		const control = page.p.sections.flatMap(section => section.rows).find(row => row.id === "todo.backend")?.control;
+		if (control?.k !== "choice") throw new Error("todo.backend is not a choice row");
+
+		expect(control.options.slice(1)).toEqual([
+			{ value: "tracker", label: "Tracker", detail: "Mirrors todos" },
+			{ value: "plain", label: "plain", detail: undefined },
+		]);
+		expect(control.options[0]?.value).toBe("native");
 	});
 
 	// Regression: clicking Tern's composer model chip again while the picker was

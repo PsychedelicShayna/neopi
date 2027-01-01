@@ -131,7 +131,7 @@ describe("bash visualization playback", () => {
 		}
 	});
 
-	it("opens a silver-marked native shell inspector through the existing inspect action", () => {
+	it("opens a bronze-marked native shell inspector through the existing inspect action", () => {
 		let inspector: Component | undefined;
 		const component = tool(completedTrace(), false, overlay => {
 			inspector = overlay;
@@ -145,7 +145,7 @@ describe("bash visualization playback", () => {
 		if (!heading || !("k" in heading) || heading.k !== "text") throw new Error("Expected a visible native title");
 		expect(heading.p?.spans).toContainEqual({
 			t: ` ${activeThemeSymbol("provenance.star")}`,
-			s: "provenanceSilver",
+			s: "provenanceBronze",
 		});
 		if (!shell || !("k" in shell) || shell.k !== "shell") throw new Error("Expected native shell contents");
 		expect(shell.p).toMatchObject({ inspector: true, lang: "bash", replayEpoch: 0, liveOrigin: false });

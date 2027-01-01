@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { pythonBackend } from "@oh-my-pi/pi-coding-agent/eval";
 import * as pythonExecutor from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { PythonKernel as PythonKernelInstance } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
@@ -686,7 +687,7 @@ describe("AgentSession python cleanup", () => {
 		expect(executeSpy).not.toHaveBeenCalled();
 	});
 
-	it("rejects eval starts that reach async preflight after dispose begins", async () => {
+	it("rejects an eval whose Python availability probe finishes after disposal starts", async () => {
 		const { tempDir, cwd } = createTempProject();
 		tempDirs.push(tempDir);
 		const executeSpy = vi.spyOn(pythonExecutor, "executePython").mockResolvedValue({
@@ -701,33 +702,31 @@ describe("AgentSession python cleanup", () => {
 			displayOutputs: [],
 			stdinRequested: false,
 		});
-		const artifactStarted = Promise.withResolvers<void>();
-		const releaseArtifact = Promise.withResolvers<void>();
-		const sessionManager = SessionManager.inMemory(cwd);
-		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
-			artifactStarted.resolve();
-			await releaseArtifact.promise;
-			return {};
+		const probeStarted = Promise.withResolvers<void>();
+		const releaseProbe = Promise.withResolvers<void>();
+		const session = await createSession(tempDir, cwd);
+		vi.spyOn(pythonBackend, "checkAvailability").mockImplementation(async () => {
+			probeStarted.resolve();
+			await releaseProbe.promise;
+			return { ok: true };
 		});
 
-		const session = await createSession(tempDir, cwd, { sessionManager });
 		const EvalTool = session.getToolByName("eval");
 		expect(EvalTool).toBeDefined();
 		const execution = EvalTool!.execute(
 			"call-id",
-			{ language: "py", code: "print('late after artifact')" },
+			{ language: "py", code: "print('late after probe')" },
 			undefined,
 			undefined,
 			undefined,
 		);
-		await artifactStarted.promise;
+		await probeStarted.promise;
 		const disposeSession = session.dispose();
-		releaseArtifact.resolve();
+		releaseProbe.resolve();
 		await expect(execution).rejects.toThrow("Eval execution is unavailable while session disposal is in progress");
 		await disposeSession;
 		expect(executeSpy).not.toHaveBeenCalled();
 	});
-
 	it("aborts every active concurrent Python execution owned by the session during dispose", async () => {
 		const { tempDir, cwd } = createTempProject();
 		tempDirs.push(tempDir);

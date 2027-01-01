@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import type { ExtensionAskDialogQuestion } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import {
 	dispatchRpcControlFrame,
@@ -332,6 +333,48 @@ await runRpcMode(session);
 			{ data: { db: "pg", size: 4, context: "server" } },
 			{ data: { db: "pg", size: 5, context: "server" } },
 		]);
+	}, 30_000);
+
+	it("answers a negotiated startup form before releasing queued commands", async () => {
+		await using temp = await TempDir.create("@rpc-startup-negotiated-form-");
+		const child = await spawnStartupDialogRuntime(
+			temp,
+			`
+    pi.on("session_start", async (_event, ctx) => {
+      await ctx.ui.confirm("Enable forms?", "startup");
+      const result = await ctx.ui.formDialog("<form><input name='trust'></form>");
+      ctx.ui.notify(JSON.stringify(result.data));
+    });`,
+		);
+		const stderr = new Response(child.stderr).text();
+		const seen: unknown[] = [];
+		const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + "\n");
+		try {
+			for await (const frame of readJsonl<unknown>(child.stdout)) {
+				if (!isRecord(frame)) continue;
+				if (frame.type === "extension_ui_request" && frame.method === "confirm") {
+					if (frame.title === "Enable forms?") {
+						send({ type: "set_form_dialog", enabled: true, id: "enable" });
+						send({ type: "get_state", id: "state" });
+					}
+					send({ type: "extension_ui_response", id: frame.id, confirmed: true });
+				} else if (frame.type === "extension_ui_request" && frame.method === "form") {
+					seen.push(frame.method);
+					send({ type: "extension_ui_response", id: frame.id, data: { trust: "yes" } });
+				} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
+					seen.push(frame.message);
+				} else if (frame.type === "response" && frame.id === "state") {
+					seen.push(frame.success);
+					child.stdin.end();
+					continue;
+				}
+				await child.stdin.flush();
+			}
+		} finally {
+			child.stdin.end();
+			await child.exited;
+		}
+		expect(seen, await stderr).toEqual(["form", '{"trust":"yes"}', "true", true]);
 	}, 30_000);
 
 	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
@@ -793,6 +836,305 @@ export default function(pi) {
 			error: "Login cancelled",
 		});
 	}, 30_000);
+});
+
+const DEPLOY_FORM = `<form>
+  <p>Which target?</p>
+  <label><input type="radio" name="target" value="prod" checked> Production</label>
+  <label><input type="radio" name="target" value="canary"> Canary</label>
+  <label><input type="radio" name="target" value="legacy" disabled> Legacy</label>
+  <p>Which checks?</p>
+  <label><input type="checkbox" name="checks" value="lint"> Lint</label>
+  <label><input type="checkbox" name="checks" value="smoke"> Smoke</label>
+  <label><input type="checkbox" name="checks" value="e2e" disabled> End-to-end</label>
+  <label>Replicas <input type="number" name="replicas" value="2" min="1"></label>
+  <label>Owner <input type="text" name="owner"></label>
+  <input type="hidden" name="release" value="r7">
+</form>`;
+
+/** The protocol v1 limit `RpcFrameEncoder.maxIntactFrameBytes` reports. */
+const FRAME_LIMIT = MAX_RPC_FRAME_BYTES - 1;
+
+describe("RPC parsed form validation", () => {
+	it("sends the form in one frame and returns the submitted data checked against it", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const result = requestRpcFormDialog(
+			pendingRequests,
+			output,
+			parseHtmlForm(DEPLOY_FORM),
+			{ timeout: 60_000 },
+			FRAME_LIMIT,
+		);
+		const request = requireRequest(output.mock.calls[0]?.[0]);
+
+		expect(output).toHaveBeenCalledWith({
+			type: "extension_ui_request",
+			id: request.id,
+			method: "form",
+			sections: parseHtmlForm(DEPLOY_FORM).sections,
+			hidden: [{ name: "release", value: "r7" }],
+			acceptImages: undefined,
+			timeout: 60_000,
+		});
+
+		// Free text stands in as "Other", numbers arrive as text, and hidden inputs keep the form's value.
+		respond(pendingRequests, request.id, {
+			data: { target: "staging", checks: ["smoke", "Rollback"], replicas: "3", owner: "ops", release: "tampered" },
+		});
+		expect(await result).toEqual({
+			data: { release: "r7", target: "staging", checks: ["smoke", "Rollback"], replicas: 3, owner: "ops" },
+		});
+	});
+
+	it.each([
+		["no data object", { data: ["prod"] }, "must carry a data object"],
+		["a field the form lacks", { data: { target: "prod", region: "eu" } }, 'unknown field "region"'],
+		["a string for a checkbox group", { data: { checks: "lint" } }, "must carry an array of strings"],
+		["an array for a radio group", { data: { target: ["prod"] } }, "must carry one string, not an array"],
+		["an option checked twice", { data: { checks: ["lint", "lint"] } }, 'unexpected value "lint"'],
+		[
+			"two free-text answers in one group",
+			{ data: { checks: ["Rollback", "Canary bake"] } },
+			'unexpected value "Canary bake"',
+		],
+		["a number below the input's min", { data: { replicas: 0 } }, 'Form field "replicas": '],
+		["a disabled radio option", { data: { target: "legacy" } }, 'disabled option "legacy"'],
+		["a disabled checkbox option", { data: { checks: ["lint", "e2e"] } }, 'disabled option "e2e"'],
+		["a number for a text input", { data: { owner: 7 } }, 'Form field "owner" must carry a string'],
+	])("rejects %s", async (_case, response, message) => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(DEPLOY_FORM), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, response);
+
+		await expect(result).rejects.toThrow(message);
+		expect(pendingRequests.size).toBe(0);
+	});
+
+	it("gives an omitted checkbox group an empty array", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(DEPLOY_FORM), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { target: "prod", replicas: 2 } });
+
+		expect(await result).toEqual({ data: { release: "r7", target: "prod", checks: [], replicas: 2, owner: "" } });
+	});
+
+	it("accepts an echoed hidden fallback for an unchecked same-name checkbox", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <input type="hidden" name="enabled" value="off">
+  <label><input type="checkbox" name="enabled" value="on"> Enabled</label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { enabled: "off" } });
+
+		expect(await result).toEqual({ data: { enabled: "off" } });
+	});
+
+	it("drops a hidden value echoed inside a checkbox group's array instead of taking it as Other", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <input type="hidden" name="checks" value="none">
+  <label><input type="checkbox" name="checks" value="lint"> Lint</label>
+  <label><input type="checkbox" name="checks" value="smoke"> Smoke</label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		// Browser-style form data: the hidden value rides along with the checked boxes.
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { checks: ["none", "lint"] } });
+
+		expect(await result).toEqual({ data: { checks: ["lint"] } });
+	});
+
+	it("keeps a selection that matches both a same-name hidden value and an enabled option", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <input type="hidden" name="tier" value="basic">
+  <label>Tier <select name="tier" required><option value="">Pick one</option><option value="basic">Basic</option><option value="pro">Pro</option></select></label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { tier: "basic" } });
+
+		expect(await result).toEqual({ data: { tier: "basic" } });
+	});
+
+	it("keeps an Other answer that matches a same-name hidden value", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <input type="hidden" name="tier" value="custom">
+  <label><input type="radio" name="tier" value="basic" required> Basic</label>
+  <label><input type="radio" name="tier" value="pro"> Pro</label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { tier: "custom" } });
+
+		expect(await result).toEqual({ data: { tier: "custom" } });
+	});
+
+	it("rejects a hidden fallback for an unchecked required checkbox", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <input type="hidden" name="enabled" value="off">
+  <label><input type="checkbox" name="enabled" value="on" required> Enabled</label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { enabled: "off" } });
+
+		await expect(result).rejects.toThrow("Required");
+		expect(pendingRequests.size).toBe(0);
+	});
+
+	it("fails a form too large for one frame without sending a truncated copy", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form><img src="data:image/png;base64,${"A".repeat(FRAME_LIMIT)}"><input type="text" name="owner" required></form>`;
+
+		await expect(
+			requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT),
+		).rejects.toThrow("too large");
+		expect(output).not.toHaveBeenCalled();
+		expect(pendingRequests.size).toBe(0);
+	});
+
+	it("checks a shared name against every field that carries it", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <label>Name <input type="text" name="name" required></label>
+  <label>Nickname <input type="text" name="name"></label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		// The optional second field must not hide the required first one.
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: {} });
+
+		await expect(result).rejects.toThrow("Required");
+	});
+
+	it("gives a shared name's entry to the field whose shape carries it", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <label><input type="radio" name="pick" value="a"> A</label>
+  <label><input type="radio" name="pick" value="b"> B</label>
+  <label><input type="checkbox" name="pick" value="x"> X</label>
+  <label><input type="checkbox" name="pick" value="y"> Y</label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		// The array fits only the checkbox group; the radio group beside it counts as unanswered.
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { pick: ["x"] } });
+
+		expect(await result).toEqual({ data: { pick: ["x"] } });
+	});
+
+	it("rejects a shared name's entry that no field of that name carries", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <label><input type="radio" name="pick" value="a"> A</label>
+  <label><input type="radio" name="pick" value="b"> B</label>
+  <label>Pick <input type="number" name="pick"></label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { pick: ["a"] } });
+
+		await expect(result).rejects.toThrow('Form field "pick" must carry');
+		expect(pendingRequests.size).toBe(0);
+	});
+
+	it("treats an omitted field named like an Object.prototype member as absent", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <label>Constructor <input type="text" name="constructor"></label>
+  <label>Target <input type="text" name="target"></label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { target: "prod" } });
+
+		expect(await result).toEqual({ data: { constructor: "", target: "prod" } });
+	});
+
+	it("accepts a value whose enabled option follows a disabled duplicate", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <label><input type="radio" name="tier" value="basic" disabled> Basic (sold out)</label>
+  <label><input type="radio" name="tier" value="basic"> Basic</label>
+  <label><input type="radio" name="tier" value="pro"> Pro</label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { data: { tier: "basic" } });
+
+		expect(await result).toEqual({ data: { tier: "basic" } });
+	});
+
+	it("keeps a control named __proto__ as an ordinary key of the data", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const html = `<form>
+  <label>Proto <input type="text" name="__proto__"></label>
+  <label>Target <input type="text" name="target"></label>
+</form>`;
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(html), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, {
+			data: JSON.parse('{"__proto__":"x","target":"prod"}'),
+		});
+
+		// The model reads the data as JSON, so the key must survive serialization.
+		expect(JSON.stringify((await result)?.data)).toBe('{"__proto__":"x","target":"prod"}');
+	});
+
+	it.each([
+		["omp's timer fires", 5, undefined],
+		["the host reports its own timeout", undefined, { cancelled: true, timedOut: true }],
+	])("submits the form's defaults when %s", async (_case, timeout, response) => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const onTimeout = vi.fn();
+		const result = requestRpcFormDialog(
+			pendingRequests,
+			output,
+			parseHtmlForm(DEPLOY_FORM),
+			{ timeout, onTimeout },
+			FRAME_LIMIT,
+		);
+		if (response) respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, response);
+
+		expect(await result).toEqual({
+			data: { release: "r7", target: "prod", checks: [], replicas: 2, owner: "" },
+			timedOut: true,
+		});
+		expect(onTimeout).toHaveBeenCalledTimes(1);
+	});
+
+	it("resolves a plain host cancel as a cancelled form", async () => {
+		const pendingRequests = new Map<string, PendingExtensionRequest>();
+		const output = vi.fn<(frame: object) => void>();
+		const result = requestRpcFormDialog(pendingRequests, output, parseHtmlForm(DEPLOY_FORM), undefined, FRAME_LIMIT);
+
+		respond(pendingRequests, requireRequest(output.mock.calls[0]?.[0]).id, { cancelled: true });
+
+		expect(await result).toBeUndefined();
+	});
 });
 
 describe("RPC form dialog", () => {

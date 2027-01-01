@@ -1,11 +1,17 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { SETTINGS_FILE_SCOPES, type SettingsFileScope } from "../overlays/settings-defs";
 import { getSelectListTheme } from "../theme";
+import { uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { scopeLabel } from "./scope-section";
 import { SelectList, type SelectItem } from "./select-list";
 
 export const COPY_SCOPE_KEY = "c";
-export const copyScopeLabel = () => t("overlaysModel.advisorConfig.copyToScope");
+const COPY_SCOPE_FEATURE = "copy-to-scope";
+export const copyScopeProvenance = () => uiProvenance("features", COPY_SCOPE_FEATURE);
+/** Lists and spans take the raw label and provenance separately; string-only displays request a suffix. */
+export const copyScopeLabel = (format?: "ansi" | "plain") =>
+	t("overlaysModel.advisorConfig.copyToScope") +
+	(format ? uiProvenanceSuffix("features", COPY_SCOPE_FEATURE, format === "ansi") : "");
 export const copyScopeHint = () => t("overlaysModel.advisorConfig.copyHint");
 
 export function copyScopeTargets(source?: SettingsFileScope): SelectItem[] {

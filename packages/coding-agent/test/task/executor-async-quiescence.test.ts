@@ -143,7 +143,7 @@ function createAsyncSession(
 		sessionManager: { appendSessionInit: () => {}, getCwd: () => process.cwd() },
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
-		getMountedXdevToolNames: () => [],
+		getMountedToolCommandNames: () => [],
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			listeners.push(listener);
 			return () => {

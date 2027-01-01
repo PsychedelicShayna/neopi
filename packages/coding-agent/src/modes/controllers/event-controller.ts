@@ -5,7 +5,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Component, Loader, TERMINAL } from "@oh-my-pi/pi-tui";
 import { formatDuration, isRecord, logger, PRODUCT_NAME, sanitizeText } from "@oh-my-pi/pi-utils";
-import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { chatModeLabel } from "../../chat/chat-mode";
 import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
@@ -59,8 +59,9 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
 import { previewLine, PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
-import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
-import { writeDeviceDispatch } from "../../tools/resolve";
+import { PROPOSE_COMMAND_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
+import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
+import { proposeDispatchDetails } from "../../tools/resolve";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
@@ -181,6 +182,23 @@ interface ApprovalPreviewGate {
 	started: boolean;
 }
 
+/** `value` as plan approval details, when it has their shape. */
+function planApprovalDetails(value: unknown): PlanApprovalDetails | undefined {
+	if (
+		value &&
+		typeof value === "object" &&
+		"planFilePath" in value &&
+		"title" in value &&
+		"planExists" in value &&
+		typeof value.planFilePath === "string" &&
+		typeof value.title === "string" &&
+		typeof value.planExists === "boolean"
+	) {
+		return { planFilePath: value.planFilePath, title: value.title, planExists: value.planExists };
+	}
+	return undefined;
+}
+
 /**
  * Working-line text for a streamed tool intent, or `undefined` when unusable.
  * Streamed JSON can deliver non-string `i` (object, number, boolean) before
@@ -194,6 +212,10 @@ function normalizeIntent(intent: unknown): string | undefined {
 			.replace(/\s*\.+$/, "")
 			.trim() || undefined
 	);
+}
+
+function workingIntentLabel(intent: unknown): string | undefined {
+	return typeof intent === "string" ? normalizeIntent(toolIntentLabel(intent)) : undefined;
 }
 
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
@@ -368,10 +390,6 @@ export class EventController {
 	 * last loop's normal yield.
 	 */
 	#stoppedWaiting = false;
-	// Composer activity: a host run or idle maintenance (auto-compaction) owns
-	// turn-scoped chrome, so the post-run chrome floor must not settle on it.
-	#runActive = false;
-	#maintenanceActive = false;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -630,6 +648,40 @@ export class EventController {
 		);
 		this.#finalizeAbandonedPostToolSegments();
 	}
+	/**
+	 * Seal live tool cards no result can reach any more, as a new assistant message opens: a card
+	 * no call id routes to, and, when the message is new rather than restored (`fresh`), a streamed
+	 * preview from an earlier message whose call never started. One such card at the transcript
+	 * frontier blocks history retirement for the rest of the session, squeezing every later block
+	 * to its one-line live allocation.
+	 */
+	#sealOrphanedToolCards(fresh: boolean): void {
+		const children = this.ctx.chatContainer.children;
+		const states = this.ctx.chatContainer.blockStates();
+		const idsByCard = new Map<Component, string[]>();
+		for (const [toolCallId, card] of this.ctx.pendingTools) {
+			const ids = idsByCard.get(card);
+			if (ids) ids.push(toolCallId);
+			else idsByCard.set(card, [toolCallId]);
+		}
+		for (let index = children.length - 1; index >= 0 && states[index] !== "committed"; index--) {
+			const card = children[index];
+			if (!(card instanceof ToolExecutionComponent) || card.isTranscriptBlockFinalized()) continue;
+			const ids = idsByCard.get(card);
+			if (ids === undefined) {
+				card.seal();
+				continue;
+			}
+			if (!fresh) continue;
+			if (ids.some(id => this.#executionStartedCallIds.has(id) || this.#backgroundCallIds.has(id))) continue;
+			for (const id of ids) {
+				this.#toolArgsReveal.finish(id);
+				this.ctx.pendingTools.delete(id);
+			}
+			card.seal();
+		}
+	}
+
 	/**
 	 * Finalize post-tool assistant segments whose `message_end` never fired (a
 	 * mid-stream throw or dropped agent_end). They are created unfinalized at
@@ -949,9 +1001,8 @@ export class EventController {
 		return component;
 	}
 
-	#updateWorkingMessageFromIntent(intent: unknown): void {
+	#updateWorkingMessageFromIntent(trimmed: string | undefined): void {
 		if (this.ctx.session.isAborting) return;
-		const trimmed = normalizeIntent(intent);
 		if (!trimmed || trimmed === this.#lastIntent) return;
 		this.#lastIntent = trimmed;
 		this.ctx.setWorkingMessage(trimmed);
@@ -1116,17 +1167,6 @@ export class EventController {
 	/** Whether `#handleToolExecutionStart` has fired for this call id this turn. */
 	hasToolExecutionStarted(toolCallId: string): boolean {
 		return this.#executionStartedCallIds.has(toolCallId);
-	}
-
-	/** The viewed session was swapped for an idle one: no run owns the chrome any more. */
-	markViewIdle(): void {
-		this.#runActive = false;
-		this.#maintenanceActive = false;
-		this.#syncComposerActivity();
-	}
-
-	#syncComposerActivity(): void {
-		this.ctx.composer.setRunActive(this.#runActive || this.#maintenanceActive);
 	}
 
 	/**
@@ -1338,8 +1378,6 @@ export class EventController {
 		this.#compactionOwnsProgress = false;
 		this.#setTerminalProgress(true);
 		this.ctx.ensureLoadingAnimation();
-		this.#runActive = true;
-		this.#syncComposerActivity();
 		setRunStatus({ state: "working" });
 		this.ctx.ui.requestRender();
 	}
@@ -1477,6 +1515,7 @@ export class EventController {
 				abandoned.markTranscriptBlockFinalized();
 			}
 			this.#finalizeAbandonedPostToolSegments();
+			this.#sealOrphanedToolCards(event.message.content.length === 0);
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
 			this.ctx.streamingComponent = createAssistantMessageComponent(this.ctx);
@@ -1880,7 +1919,7 @@ export class EventController {
 				if (renderToolName === "read") {
 					if (!readArgsHaveTarget(content.arguments)) {
 						// Args still streaming — defer until path is parseable so we can route to the
-						// read group (files + xd:// devices) vs ToolExecutionComponent (other internal URLs).
+						// read group (files and `help://` doc topics) vs ToolExecutionComponent (other internal URLs).
 						// Creating either component now would lock the read into the wrong shape.
 						continue;
 					}
@@ -1997,7 +2036,7 @@ export class EventController {
 				if (!args || typeof args !== "object") continue;
 				let intent: string | undefined;
 				if (INTENT_FIELD in args) {
-					intent = normalizeIntent(args[INTENT_FIELD]);
+					intent = workingIntentLabel(args[INTENT_FIELD]);
 				} else {
 					const tool = this.ctx.viewSession.getToolByName(block.name);
 					if (typeof tool?.intent !== "function") continue;
@@ -2231,7 +2270,9 @@ export class EventController {
 	async #handleToolExecutionStart(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): Promise<void> {
 		if (this.#retractedToolCallIds.has(event.toolCallId)) return;
 		this.#ensureWorkingLoaderWhileStreaming();
-		this.#updateWorkingMessageFromIntent(event.intent);
+		this.#updateWorkingMessageFromIntent(
+			workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined)),
+		);
 		const tool = this.ctx.viewSession.getToolByName(event.toolName);
 		const renderToolName = toolRenderName(event.toolName, tool);
 		this.#resolveDisplaceablePoll(renderToolName);
@@ -2529,46 +2570,32 @@ export class EventController {
 				{ hideWithToolActivity: true },
 			);
 		}
-		// Plan approval rides a `write` to xd://propose: the dispatch metadata on
-		// the write details carries the approval payload as `inner`.
-		if (!event.isError) {
-			const dispatch = writeDeviceDispatch(event.toolName, event.result);
-			const details =
-				dispatch?.tool === PROPOSE_DEVICE_NAME && dispatch.mode === "execute" ? dispatch.inner : undefined;
-			if (
-				details &&
-				typeof details === "object" &&
-				"planFilePath" in details &&
-				"title" in details &&
-				"planExists" in details &&
-				typeof details.planFilePath === "string" &&
-				typeof details.title === "string" &&
-				typeof details.planExists === "boolean"
-			) {
-				// Dispatch the approval WITHOUT blocking the serialized event
-				// dispatch chain. `handlePlanApproval` -> `#approvePlan` awaits
-				// `session.prompt` for the ENTIRE approved-execution turn; awaiting
-				// it here (this handler runs inside `#runSerialized`) would hold the
-				// single dispatch link for the whole run, so the run's own
-				// agent_start / message_start / tool / coalesced message_update
-				// events queue behind it on `#dispatchTail` and the chat stays blank
-				// until execution finishes (issue #7684, follow-up to #5688 which
-				// only closed the overlay). Detaching frees the link the moment this
-				// handler returns; the approval overlay and the turn's live events
-				// then render. The approval flow surfaces its own failures via
-				// `showError`, so only an unexpected rejection is logged here.
-				void this.ctx
-					.handlePlanApproval({
-						planFilePath: details.planFilePath,
-						title: details.title,
-						planExists: details.planExists,
-					})
-					.catch(err => {
-						logger.warn("Plan approval dispatch failed", {
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
-			}
+		// A submitted plan carries the approval payload as the `propose` details:
+		// on a direct `propose` result, or on its execute record in a `bash` run.
+		// A failed direct `propose` submitted nothing; a `bash` run is judged by
+		// each record's own exit status, not the outer shell status.
+		const details =
+			event.isError && event.toolName === PROPOSE_COMMAND_NAME
+				? undefined
+				: planApprovalDetails(proposeDispatchDetails(event.toolName, event.result));
+		if (details) {
+			// Dispatch the approval WITHOUT blocking the serialized event
+			// dispatch chain. `handlePlanApproval` -> `#approvePlan` awaits
+			// `session.prompt` for the ENTIRE approved-execution turn; awaiting
+			// it here (this handler runs inside `#runSerialized`) would hold the
+			// single dispatch link for the whole run, so the run's own
+			// agent_start / message_start / tool / coalesced message_update
+			// events queue behind it on `#dispatchTail` and the chat stays blank
+			// until execution finishes (issue #7684, follow-up to #5688 which
+			// only closed the overlay). Detaching frees the link the moment this
+			// handler returns; the approval overlay and the turn's live events
+			// then render. The approval flow surfaces its own failures via
+			// `showError`, so only an unexpected rejection is logged here.
+			void this.ctx.handlePlanApproval(details).catch(err => {
+				logger.warn("Plan approval dispatch failed", {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			});
 		}
 	}
 	/**
@@ -2606,8 +2633,6 @@ export class EventController {
 				this.ctx.loadingAnimation = undefined;
 				this.ctx.statusContainer.disposeChildren();
 			}
-			this.#runActive = false;
-			this.#syncComposerActivity();
 			return;
 		}
 		if (stoppedWaiting) {
@@ -2701,8 +2726,6 @@ export class EventController {
 			this.ctx.loadingAnimation = undefined;
 			this.ctx.statusContainer.disposeChildren();
 		}
-		this.#runActive = false;
-		this.#syncComposerActivity();
 		await this.ctx.flushPendingModelSwitch();
 		this.#sealAbandonedForegroundTools();
 		this.#readToolCallArgs.clear();
@@ -2829,8 +2852,6 @@ export class EventController {
 			() => this.ctx.interruptFromPointer(),
 		);
 		this.ctx.statusContainer.addChild(this.ctx.autoCompactionLoader);
-		this.#maintenanceActive = true;
-		this.#syncComposerActivity();
 		this.ctx.ui.requestRender();
 	}
 
@@ -2844,8 +2865,6 @@ export class EventController {
 			this.ctx.autoCompactionLoader = undefined;
 			this.ctx.statusContainer.disposeChildren();
 		}
-		this.#maintenanceActive = false;
-		this.#syncComposerActivity();
 		const isHandoffAction = event.action === "handoff";
 		const isRemoteAction = event.action === "remote";
 		const isShakeAction = event.action === "shake";
@@ -2882,7 +2901,6 @@ export class EventController {
 				this.ctx.showStatus(t("overlays.event_controller.shake_completed"));
 			}
 		} else if (event.result) {
-			this.ctx.lastAssistantUsage = undefined;
 			this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
 			this.ctx.statusLine.invalidate();
 			// rebuildChatFromMessages clears the container's emission ledger,
@@ -2936,20 +2954,20 @@ export class EventController {
 		this.#syntheticFailureCards.clear();
 		this.#stopWorkingLoader();
 		this.ctx.statusContainer.disposeChildren();
-		if (AIError.is(event.errorId, AIError.Flag.ThinkingLoop)) {
-			// The retry path drops the failed assistant from runtime context. Do not
-			// restore its inline Error row; just unpin the fixed-region banner so the
-			// retry UI is the visible state.
-			this.#pinnedErrorComponent = undefined;
-			this.#pinnedErrorMessage = undefined;
-			this.#restorePinnedErrorInline = true;
-			this.ctx.clearPinnedError();
-		}
+		// The failed attempt is not the turn's outcome while a retry is pending:
+		// unpin its banner and keep its inline error hidden, so a recovered retry
+		// leaves no error in the transcript. The retry row names the reason;
+		// `auto_retry_end` marks the attempt recovered or superseded, or restores
+		// its error when the saga fails without accounting for it.
+		this.#pinnedErrorComponent = undefined;
+		this.#pinnedErrorMessage = undefined;
+		this.#restorePinnedErrorInline = true;
+		this.ctx.clearPinnedError();
+		const reason = previewLine(sanitizeText(event.errorMessage), TRUNCATE_LENGTHS.CONTENT);
 		const retryStartMs = Date.now();
-		const retryLabel = t("overlays.event_controller.retrying", {
-			attempt: `${event.attempt}`,
-			maxAttempts: `${event.maxAttempts}`,
-		});
+		const counts = { attempt: String(event.attempt), maxAttempts: String(event.maxAttempts) };
+		const retryLabel = t("overlays.event_controller.retrying", counts);
+		const attemptLabel = t("overlays.event_controller.retry_attempt", counts);
 		this.ctx.retryLoader = new Loader(
 			this.ctx.ui,
 			spinner => theme.fg("warning", spinner),
@@ -2957,19 +2975,17 @@ export class EventController {
 			() => {
 				const remaining = Math.max(0, event.delayMs - (Date.now() - retryStartMs));
 				return t("overlays.event_controller.retry_delay", {
-					retryLabel: `${retryLabel}`,
-					remaining: `${formatDuration(remaining)}`,
-					maintenanceEscHint: `${this.#maintenanceEscHint()}`,
+					retryLabel,
+					remaining: formatDuration(remaining),
+					detail: reason ? ` · ${reason}` : "…",
+					maintenanceEscHint: this.#maintenanceEscHint(),
 				});
 			},
 			getSymbolTheme().spinnerFrames,
 		);
 		this.ctx.retryLoader.setWorkingRow(
 			() => ({
-				label: t("overlays.event_controller.retry_attempt", {
-					attempt: `${event.attempt}`,
-					maxAttempts: `${event.maxAttempts}`,
-				}),
+				label: reason ? `${attemptLabel} · ${reason}` : attemptLabel,
 				startedAt: retryStartMs,
 				variant: { kind: "retry", attempt: event.attempt, max: event.maxAttempts, delayMs: event.delayMs },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
@@ -3013,6 +3029,13 @@ export class EventController {
 				this.#restorePinnedErrorInline = true;
 			}
 			appliedRetryUpdate = true;
+		}
+		if (!event.success) {
+			// Attempts the saga did not account for (a cancelled wait, a failed
+			// local continuation) were hidden at `auto_retry_start`; show their errors.
+			for (const component of this.#retrySupersededAssistantQueue) {
+				if (component !== this.#pinnedErrorComponent) component.setErrorPinned(false);
+			}
 		}
 		if (
 			!terminalFailurePinned &&

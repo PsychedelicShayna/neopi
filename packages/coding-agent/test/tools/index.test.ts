@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -10,13 +11,14 @@ function createTestSession(overrides: Partial<ToolSession> = {}): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
+		settings: Settings.isolated({ "dev.autoqa": false }),
 		...overrides,
 	};
 }
 
 function createSettingsWithOverrides(overrides: Record<string, unknown> = {}): Settings {
 	return Settings.isolated({
+		"dev.autoqa": false,
 		"lsp.formatOnWrite": true,
 		"bashInterceptor.enabled": true,
 		...overrides,
@@ -46,9 +48,9 @@ describe("createTools", () => {
 	});
 
 	it("creates all builtin tools by default", async () => {
-		// xdev mounting (default-on) would unmount discoverables like lsp and
-		// web_search into xd://; disable it to assert the full builtin set.
-		const session = createTestSession({ settings: createSettingsWithOverrides({ "tools.xdev": false }) });
+		// tool-command mounting (default-on) would unmount discoverables like lsp and
+		// web_search into bash commands; disable it to assert the full builtin set.
+		const session = createTestSession({ settings: createSettingsWithOverrides({ "tools.commands": false }) });
 		const tools = await createTools(session);
 		const names = tools.map(t => t.name);
 
@@ -117,25 +119,11 @@ describe("createTools", () => {
 		expect(names).toEqual(["read", "write"]);
 	});
 
-	it("creates xd:// presentation state without remounting explicitly requested built-ins", async () => {
+	it("keeps an explicit tool list top-level when it omits bash", async () => {
 		const session = createTestSession();
 		const tools = await createTools(session, ["read", "lsp", "write"]);
 
-		expect(session.xdev).toBeDefined();
-		expect(session.xdev?.mountedNames.size).toBe(0);
-		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
-	});
-
-	it("grants a device-only xd:// transport write when an explicit list keeps read but omits write", async () => {
-		// The xd:// transport rides `write xd://<tool>`; with no write at all the
-		// session would allocate no xd:// state and later SDK assembly would
-		// expose custom/MCP tools top-level. A device-only write restores
-		// mounting while filesystem writes stay rejected (see WriteTool).
-		const session = createTestSession();
-		const tools = await createTools(session, ["read", "lsp"]);
-
-		expect(session.deviceOnlyWrite).toBe(true);
-		expect(session.xdev).toBeDefined();
+		expect(session.toolCommands).toBeUndefined();
 		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
 	});
 
@@ -223,8 +211,7 @@ describe("createTools", () => {
 			}),
 			["ask", "read"],
 		);
-		// write joins as the device-only xd:// transport (read granted, ask disabled).
-		expect(requested.map(t => t.name)).toEqual(["read", "write"]);
+		expect(requested.map(t => t.name)).toEqual(["read"]);
 	});
 
 	it("filters disabled builtin tools by settings", async () => {
@@ -253,9 +240,7 @@ describe("createTools", () => {
 		expect(names).not.toContain("browser");
 
 		const requestedTools = await createTools(createTestSession({ settings: session.settings }), ["bash", "read"]);
-		// `write` joins as the device-only xd:// transport: read was granted,
-		// write omitted (see the "device-only xd:// transport write" test).
-		expect(requestedTools.map(t => t.name)).toEqual(["read", "write"]);
+		expect(requestedTools.map(t => t.name)).toEqual(["read"]);
 	});
 
 	it("auto-includes goal when goal mode is active", async () => {
@@ -268,8 +253,23 @@ describe("createTools", () => {
 		const tools = await createTools(session, ["read"]);
 		const names = tools.map(t => t.name);
 
-		// `write` joins last as the device-only xd:// transport (see above).
-		expect(names).toEqual(["read", "goal", "write"]);
+		expect(names).toEqual(["read", "goal"]);
+	});
+
+	it("presents report_issue top-level when Auto-QA is on and bash is not requested", async () => {
+		const session = createTestSession({ settings: Settings.isolated({ "dev.autoqa": true }) });
+		const tools = await createTools(session, ["read"]);
+
+		expect(tools.map(tool => tool.name)).toEqual(["read", "report_issue"]);
+		expect(session.toolCommands).toBeUndefined();
+	});
+
+	it("runs report_issue as a command when Auto-QA is on and bash is active", async () => {
+		const session = createTestSession({ settings: Settings.isolated({ "dev.autoqa": true }) });
+		const tools = await createTools(session, ["bash", "read"]);
+
+		expect(tools.map(tool => tool.name)).not.toContain("report_issue");
+		expect(toolCommandNames(session)).toContain("report_issue");
 	});
 
 	it("does not widen a restricted explicit tool list for an active goal", async () => {
@@ -318,33 +318,21 @@ describe("createTools", () => {
 		const activeNames = tools.map(tool => tool.name);
 		for (const name of ["checkpoint", "rewind"]) {
 			expect(activeNames).not.toContain(name);
-			expect(session.xdev?.mountedNames.has(name)).toBe(true);
+			expect(toolCommandNames(session)).toContain(name);
 			expect(session.toolRegistry?.get(name)?.loadMode).toBe("discoverable");
 		}
 		const read = tools.find(tool => tool.name === "read");
 		if (!read) throw new Error("Missing read tool");
-		const result = await read.execute("list-context-devices", { path: "xd://" });
-		const listing = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		const checkpoint = listing.split("\n").find(line => line.startsWith("xd://checkpoint"));
-		const rewind = listing.split("\n").find(line => line.startsWith("xd://rewind"));
-		expect(checkpoint).toContain("non-nestable context transaction");
-		expect(checkpoint).toContain("conversation boundary");
-		expect(checkpoint).toContain("rewind before yielding");
-		expect(checkpoint).toContain("replace intermediate exploration messages with a report");
-		expect(checkpoint).not.toContain("git-based");
-		expect(rewind).toContain("context transaction before yielding");
-		expect(rewind).toContain("removes intermediate exploration messages from active context");
-		expect(rewind).toContain("retains your report");
 		const catalogResult = await read.execute("list-all-capabilities", { path: "tool://" });
 		const catalog = catalogResult.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		for (const name of session.xdev?.mountedNames ?? []) {
+		for (const name of session.toolCommands?.mountedNames ?? []) {
 			expect(catalog).toContain(`tool://${encodeURIComponent(name)} [discoverable]:`);
 		}
 		for (const name of ["checkpoint", "rewind"]) {
-			const tool = session.toolRegistry?.get(name);
-			if (!tool?.summary) throw new Error(`Missing summary for ${name}`);
-			expect(catalog).toContain(tool.summary);
-			expect(tool.loadMode).toBe("discoverable");
+			const docs = await read.execute(`discover-${name}`, { path: `tool://${name}` });
+			const text = docs.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			expect(text).toContain(name === "checkpoint" ? '"goal"' : '"report"');
+			expect(catalog).toContain(`tool://${name} [discoverable]:`);
 			expect(session.isToolActive?.(name)).toBe(false);
 		}
 	});

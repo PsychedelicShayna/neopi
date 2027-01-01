@@ -12,7 +12,7 @@ import { continuesConversation } from "../modes/utils/conversation-position";
 import type { FreshSessionResult } from "../session/agent-session";
 import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
 import { runCompactionControl } from "../session/compaction-controls";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { isInterruptReason } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
@@ -20,6 +20,7 @@ import {
 	createSessionWorktree,
 	defaultSessionWorktreeBranch,
 	formatSessionWorktreeSummary,
+	runSessionWorktreeHook,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import { formatShakeSummary, type ShakeMode } from "../session/shake-types";
@@ -76,10 +77,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			);
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.
-			if (
-				err instanceof CompactionCancelledError &&
-				(err.cause === USER_INTERRUPT_LABEL || runtime.signal?.aborted)
-			) {
+			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
 				return;
 			}
 			const message = errorMessage(err);
@@ -1056,6 +1054,10 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				await runtime.output(t("commands.lifecycle.worktreeCleanupFailed", { error: cleanup.errorMessage }));
 			}
 			await runtime.output(formatSessionWorktreeSummary(worktree, cleanup.cleaned));
+			for (const warning of await runSessionWorktreeHook(worktree, runtime.session)) {
+				// Cancelled while the hook ran: ACP has answered the prompt, and a late warning would land in the next turn.
+				if (!runtime.signal?.aborted) await runtime.output(`Warning: ${warning}`);
+			}
 			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {

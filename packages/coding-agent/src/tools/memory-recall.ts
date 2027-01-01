@@ -4,8 +4,8 @@ import { logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { MEMORY_TOOL_REFS } from "../memory-backend/tool-names";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
-import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -25,7 +25,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 			"tools/recall.md",
 			recallDescription,
 			{
-				toolRefs: sessionMemoryToolRefs(this.session),
+				toolRefs: MEMORY_TOOL_REFS,
 			},
 			{ cwd: this.session.cwd },
 		);

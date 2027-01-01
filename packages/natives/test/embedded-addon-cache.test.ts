@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type EmbeddedAddonFile, extractEmbeddedAddons } from "../native/loader-state.js";
+import {
+	type EmbeddedAddonFile,
+	embeddedAddonPath,
+	extractEmbeddedAddons,
+	pruneStaleEmbeddedAddons,
+} from "../native/loader-state.js";
 
 // A fork ships many builds under one upstream version, so the per-version
 // cache can hold a same-size addon from a different build. Each build extracts
@@ -20,7 +25,7 @@ describe("embedded addon cache", () => {
 			variant: "modern",
 			filename,
 			size: bytes.length,
-			sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+			hash: Bun.CryptoHasher.hash("sha256", bytes, "hex"),
 			zstdPath,
 		};
 	}
@@ -55,5 +60,51 @@ describe("embedded addon cache", () => {
 		expect(theirs).not.toBe(ours);
 		expect(await fs.readFile(ours!, "utf8")).toBe("new!");
 		expect(await fs.readFile(theirs!, "utf8")).toBe("odd!");
+	});
+
+	it("rejects same-size archive bytes that do not match the manifest", async () => {
+		await Bun.write(files[0].zstdPath, Bun.zstdCompressSync(Buffer.from("old!")));
+		expect(() => extractEmbeddedAddons({ files, targetDir })).toThrow("Embedded addon hash mismatch");
+		expect(await Bun.file(embeddedAddonPath(targetDir, files[0])).exists()).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")("keeps an idle mapped build until its holder dies", async () => {
+		const [addon] = extractEmbeddedAddons({ files, targetDir });
+		const versionDir = path.dirname(addon);
+		const other = await embed("other", Buffer.from("old!"));
+		const [active] = extractEmbeddedAddons({ files: [other], targetDir });
+		const holder = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`import { openSync } from "node:fs";
+				const file = process.argv[1];
+				const mapping = Bun.mmap(file, { shared: false });
+				// Darwin's lsof can see open descriptors even for a non-image mmap.
+				if (process.platform === "darwin") openSync(file);
+				console.log("mapped:", mapping[0]);
+				await Bun.stdin.text();
+				console.log(mapping[0]);`,
+				addon,
+			],
+			{ stdin: "pipe", stdout: "pipe" },
+		);
+		const output = holder.stdout.getReader();
+		const input = { targetDir, keepHashes: [other.hash] };
+		try {
+			expect(new TextDecoder().decode((await output.read()).value)).toContain("mapped: 110");
+			await fs.utimes(versionDir, 0, 0);
+			expect(pruneStaleEmbeddedAddons(input)).toEqual([]);
+			expect(await Bun.file(addon).text()).toBe("new!");
+		} finally {
+			holder.kill("SIGKILL");
+			await holder.exited;
+			output.releaseLock();
+		}
+
+		await fs.utimes(versionDir, 0, 0);
+		expect(pruneStaleEmbeddedAddons(input)).toEqual([versionDir]);
+		expect(await Bun.file(addon).exists()).toBe(false);
+		expect(await Bun.file(active).text()).toBe("old!");
 	});
 });

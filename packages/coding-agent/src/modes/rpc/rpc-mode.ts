@@ -16,10 +16,8 @@ import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { MessageOrigin, Model } from "@oh-my-pi/pi-ai";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { defaultFormData, type HtmlFormValue } from "@oh-my-pi/pi-tui/html-form/data";
-import { type HtmlForm, parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import { $env, getAgentDir, isRecord, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { EXIT_WITH_PARENT_EXIT_CODE, EXIT_WITH_PARENT_TEARDOWN_MS, tearDownExitTarget } from "../../exit-with-parent";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
@@ -47,6 +45,16 @@ import {
 import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import { discoverMixtures, mixturesConfigFilePath } from "../../moa/config";
 import { checkMixture, readMixtureDefinitionFile, saveMixtureDefinition } from "../../moa/registration";
+import {
+	choiceValue,
+	defaultFormData,
+	fieldError,
+	type HtmlFormData,
+	type HtmlFormValue,
+	isArrayChoice,
+	textValue,
+} from "@oh-my-pi/pi-tui/html-form/data";
+import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "@oh-my-pi/pi-tui/html-form/parse";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { runSubagentFastCommand, setSubagentFast, setSubagentThinkingLevel } from "../../registry/subagent-controls";
 import {
@@ -58,6 +66,7 @@ import {
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
@@ -92,6 +101,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { RpcLiveBridge, type RpcLiveControl, type RpcLiveSessionFactory } from "./rpc-live";
 import { findRpcModel, type RpcModelLookupSession, serializeRpcModel } from "./rpc-model";
 import { RpcDictationBridge, type RpcDictationControl, type RpcDictationControllerFactory } from "./rpc-dictation";
+import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcOutputWriter } from "./rpc-output";
 import { isRpcPlanProposalResponse, RpcPlanModeController, RpcSetModeError } from "./rpc-plan-mode";
 import { RpcExtensionUserMessageTracker, RpcPromptResults, watchAndReportPromptResult } from "./rpc-prompt-results";
@@ -531,6 +541,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * backgrounded too, so a cold prediction engine never stalls the command queue
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
  * connected or recording, so they are backgrounded and their stop commands can cancel them.
+ * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
+ * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
  * concurrent commands is not guaranteed and clients MUST match on `id`.
  * Provider usage fetches (`get_usage`) are backgrounded for the same reason.
@@ -563,6 +575,8 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		BACKGROUND_COMMANDS.has(command.type) ||
 		command.type === "prompt" ||
 		command.type === "steer" ||
+		command.type === "resume" ||
+		command.type === "abort_and_deliver_queue" ||
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
 		command.type === "navigate_tree" ||
@@ -591,6 +605,8 @@ const USER_INPUT_TYPES: Record<string, true> = {
 	steer: true,
 	follow_up: true,
 	abort_and_prompt: true,
+	abort_and_deliver_queue: true,
+	resume: true,
 };
 
 const SESSION_CHANGE_TYPES: Record<string, true> = {
@@ -818,7 +834,7 @@ export class RpcShutdownCoordinator {
 	}
 }
 
-/** UTF-8 JSON size of `value`, as compared against `RpcFrameEncoder.maxResponseBytes`. */
+/** UTF-8 JSON size of `value`, as compared against `RpcFrameEncoder.maxIntactFrameBytes`. */
 function encodedBytes(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value));
 }
@@ -1076,7 +1092,7 @@ export async function openRpcSession(
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !modelsAreEqual(session.model, model)) await session.setModel(model);
+	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await session.setModel(model);
 	return {
 		cancelled,
 		resumed: !cancelled && latest !== null,
@@ -1324,12 +1340,145 @@ export async function requestRpcAskDialog(
 	return timedOut ? timedOutAskDialogResult(questions) : result;
 }
 
+/**
+ * Value a choice field's submitted entry gives: each string must be one of the
+ * field's enabled option values, except one free-text entry when the field
+ * offers "Other". Checkbox groups and multi-selects take an array; every other
+ * choice takes one string.
+ */
+function parseFormChoice(field: ChoiceField, value: unknown): HtmlFormValue | undefined {
+	const label = JSON.stringify(field.name);
+	// An omitted field means nothing checked: an empty array for array choices, as `choiceValue` gives everywhere else.
+	if (value === undefined) return choiceValue(field, new Set());
+	const array = isArrayChoice(field);
+	const shape = array ? "an array of strings" : "one string, not an array";
+	if (array !== Array.isArray(value)) throw new Error(`Form field ${label} must carry ${shape}`);
+	const entries: unknown[] = array ? (value as unknown[]) : [value];
+
+	// Map each entry to an option index, keeping at most one unmatched entry as the "Other" text.
+	const checked = new Set<number>();
+	let other: string | undefined;
+	for (const entry of entries) {
+		if (typeof entry !== "string") throw new Error(`Form field ${label} must carry ${shape}`);
+		// Prefer an enabled option, so a disabled duplicate of the same value earlier in the group cannot shadow it.
+		const enabled = field.options.findIndex(option => !option.disabled && option.value === entry);
+		const index = enabled >= 0 ? enabled : field.options.findIndex(option => option.value === entry);
+		if (index >= 0 && field.options[index]!.disabled) {
+			throw new Error(`Form field ${label} carries disabled option ${JSON.stringify(entry)}`);
+		}
+		if (index >= 0 && !checked.has(index)) {
+			checked.add(index);
+		} else if (index < 0 && field.other && other === undefined) {
+			other = entry;
+		} else {
+			throw new Error(`Form field ${label} carries unexpected value ${JSON.stringify(entry)}`);
+		}
+	}
+	return choiceValue(field, checked, other);
+}
+
+/**
+ * Keeps valid selections, treating an echoed same-name hidden value as no selection when it cannot be the answer.
+ * A host submitting like a browser sends the hidden value inside an array choice's entries too: there it is dropped
+ * up front when no option carries it (it would otherwise pose as the "Other" text), else only when keeping it fails.
+ */
+function parseChoiceOrHiddenFallback(
+	field: ChoiceField,
+	value: unknown,
+	hiddenValue: string | undefined,
+): HtmlFormValue | undefined {
+	if (hiddenValue === undefined) return parseFormChoice(field, value);
+	const echo = Array.isArray(value) ? value.indexOf(hiddenValue) : value === hiddenValue ? 0 : -1;
+	if (echo < 0) return parseFormChoice(field, value);
+	const withoutEcho = Array.isArray(value) ? value.toSpliced(echo, 1) : undefined;
+	if (Array.isArray(value) && !field.options.some(option => option.value === hiddenValue)) {
+		return parseFormChoice(field, withoutEcho);
+	}
+	try {
+		return parseFormChoice(field, value);
+	} catch {
+		return parseFormChoice(field, withoutEcho);
+	}
+}
+
+/** Value a text field's submitted entry gives: a string, or a number for `number`/`range` inputs; absent counts as empty. */
+function parseFormText(field: TextField, value: unknown): HtmlFormValue {
+	if (value === undefined) return textValue(field, "");
+	const numeric = field.type === "number" || field.type === "range";
+	if (typeof value === "string" || (numeric && typeof value === "number" && Number.isFinite(value))) {
+		return textValue(field, String(value));
+	}
+	throw new Error(`Form field ${JSON.stringify(field.name)} must carry a string${numeric ? " or a number" : ""}`);
+}
+
+/** Validates submitted `form` data against the parsed form; any mismatch throws instead of guessing. */
+function parseFormDialogResponse(
+	response: RpcExtensionUIResponse,
+	form: HtmlForm,
+	dialogOptions: ExtensionUIDialogOptions,
+): ExtensionFormDialogResult | undefined {
+	if ("cancelled" in response && response.cancelled) {
+		if (response.timedOut) dialogOptions.onTimeout?.();
+		return undefined;
+	}
+	const submitted: unknown = "data" in response ? response.data : undefined;
+	if (!isRecord(submitted) || Array.isArray(submitted))
+		throw new Error("Form dialog response must carry a data object");
+
+	// Reject names the form does not have; hidden inputs may be echoed but keep the form's own values.
+	const named = form.fields.filter(field => field.name);
+	const names = new Set([...named.map(field => field.name), ...form.hidden.map(([name]) => name)]);
+	for (const name of Object.keys(submitted)) {
+		if (!names.has(name)) throw new Error(`Form dialog data carries unknown field ${JSON.stringify(name)}`);
+	}
+
+	// One entry answers every field of its name, as in HTML form data. Each field that can carry the entry takes it;
+	// a same-name field of another shape (a radio group beside a checkbox group, a group without "Other" beside a
+	// text input) counts as unanswered, as it would in the TUI where the last field wins. At least one field must
+	// carry the entry, and every field must pass the rules the form dialogs apply on submit.
+	// A null prototype keeps a control named `__proto__` an ordinary key instead of hitting the inherited setter.
+	const data: HtmlFormData = Object.assign(Object.create(null), Object.fromEntries(form.hidden));
+	const hidden = new Map(form.hidden);
+	const byName = Map.groupBy(named, field => field.name!);
+	for (const [name, fields] of byName) {
+		const entry = Object.hasOwn(submitted, name) ? submitted[name] : undefined;
+		const hiddenValue = hidden.get(name);
+		let mismatch: unknown;
+		const values = fields.map(field => {
+			try {
+				const value =
+					field.kind === "choice"
+						? parseChoiceOrHiddenFallback(field, entry, hiddenValue)
+						: parseFormText(field, entry);
+				return { field, value, carried: true };
+			} catch (error) {
+				// Only a field sharing its name may decline the entry; a lone field's mismatch fails the answer.
+				if (fields.length === 1) throw error;
+				mismatch ??= error;
+				const value = field.kind === "choice" ? parseFormChoice(field, undefined) : parseFormText(field, undefined);
+				return { field, value, carried: false };
+			}
+		});
+		if (!values.some(({ carried }) => carried)) throw mismatch;
+		for (const { field, value, carried } of values) {
+			const problem = fieldError(field, value);
+			if (problem) throw new Error(`Form field ${JSON.stringify(name)}: ${problem}`);
+			if (carried && value !== undefined) data[name] = value;
+		}
+	}
+	const notes = parseFormNotes("notes" in response ? response.notes : undefined, dialogOptions.acceptImages === true);
+	const timedOut = "timedOut" in response && response.timedOut === true;
+	if (timedOut) dialogOptions.onTimeout?.();
+	return { data, ...(notes ? { notes } : {}), ...(timedOut ? { timedOut: true } : {}) };
+}
+
 /** Sends one parsed form; hidden input values always come from the server's form. */
 export async function requestRpcFormDialog(
 	pendingRequests: Map<string, PendingExtensionRequest>,
 	output: RpcOutput,
 	form: HtmlForm,
 	dialogOptions?: ExtensionUIDialogOptions,
+	maxFrameBytes?: number,
 ): Promise<ExtensionFormDialogResult | undefined> {
 	if (dialogOptions?.signal?.aborted) return undefined;
 	const hidden = form.hidden.map(([name, value]) => ({ name, value }));
@@ -1346,42 +1495,20 @@ export async function requestRpcFormDialog(
 		timeout: dialogOptions?.timeout,
 		acceptImages: dialogOptions?.acceptImages,
 	} satisfies Omit<Extract<RpcExtensionUIRequest, { method: "form" }>, "type" | "id">;
-	const result = await requestRpcDialog<ExtensionFormDialogResult | undefined>(
-		pendingRequests,
-		output,
-		{ ...dialogOptions, onTimeout },
-		undefined,
-		request,
-		response => {
-			if ("cancelled" in response && response.cancelled) {
-				if (response.timedOut === true) onTimeout();
-				return undefined;
-			}
-			if (!("data" in response) || !isRecord(response.data) || Array.isArray(response.data)) {
-				throw new Error("Form dialog response must carry data keyed by field name");
-			}
-			for (const value of Object.values<unknown>(response.data)) {
-				if (!isFormValue(value))
-					throw new Error("Form dialog values must be strings, finite numbers, or string arrays");
-			}
-			const notes = parseFormNotes(response.notes, dialogOptions?.acceptImages === true);
-			if (response.timedOut === true) onTimeout();
-			return {
-				data: { ...response.data, ...hiddenData },
-				...(notes ? { notes } : {}),
-				...(response.timedOut === true ? { timedOut: true } : {}),
-			};
-		},
+	if (maxFrameBytes !== undefined) {
+		// Snowflake ids have a fixed encoded size. Never send a truncated set of controls.
+		const bytes = encodedBytes({ type: "extension_ui_request", id: Snowflake.next(), ...request });
+		if (bytes > maxFrameBytes) {
+			throw new Error(
+				`Form is too large for the RPC host (${bytes} bytes, limit ${maxFrameBytes}); use fewer or smaller images, or split the form`,
+			);
+		}
+	}
+	const opts = { ...dialogOptions, onTimeout };
+	const result = await requestRpcDialog(pendingRequests, output, opts, undefined, request, response =>
+		parseFormDialogResponse(response, form, opts),
 	);
 	return result ?? (timedOut ? { data: { ...defaultFormData(form), ...hiddenData }, timedOut: true } : undefined);
-}
-
-function isFormValue(value: unknown): value is HtmlFormValue {
-	return (
-		typeof value === "string" ||
-		(typeof value === "number" && Number.isFinite(value)) ||
-		(Array.isArray(value) && value.every(item => typeof item === "string"))
-	);
 }
 
 function parseFormNotes(value: unknown, acceptImages: boolean): ExtensionFormDialogResult["notes"] {
@@ -1426,7 +1553,6 @@ function parseFormNotes(value: unknown, acceptImages: boolean): ExtensionFormDia
 	}
 	return notes.length ? notes : undefined;
 }
-
 export function requestRpcEditor(
 	pendingRequests: Map<string, PendingExtensionRequest>,
 	output: RpcOutput,
@@ -1742,6 +1868,7 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 	const maxResponseBytes = (): number => ctx.maxResponseBytes?.() ?? Number.MAX_SAFE_INTEGER;
 	const wordPredictor = new RpcWordPredictor();
 	const inputGate = ctx.inputGate ?? new RpcUserInputGate();
+	let modelPicker: RpcModelPicker | undefined;
 	const builtinCommandAborts = ctx.builtinCommandAborts ?? new Set<AbortController>();
 	const abortBuiltinCommands = (reason: string): void => {
 		for (const controller of builtinCommandAborts) controller.abort(reason);
@@ -1985,6 +2112,32 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
 				return fitAbortAndRestoreQueueResponse(id, restored, maxResponseBytes());
+			}
+
+			case "abort_and_deliver_queue": {
+				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
+				// before is queued by the time this runs and is the one the continuation takes.
+				const aborted = await inputGate.enqueue(async () => {
+					if (!inputGate.isCurrent(command) || !session.isStreaming || !session.hasInterruptibleInput) {
+						return false;
+					}
+					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+					return true;
+				});
+				return success(id, "abort_and_deliver_queue", { aborted });
+			}
+
+			case "resume": {
+				// The TUI's `.`/`c`, ordered behind earlier input like abort_and_deliver_queue.
+				// Answer once the continuation is under way; a failure after that is a late error.
+				await inputGate.enqueue(async () => {
+					if (!inputGate.isCurrent(command) || ctx.isShutdownRequested?.()) return;
+					const admitted = Promise.withResolvers<void>();
+					const resuming = session.resume({ onAdmitted: admitted.resolve });
+					await Promise.race([resuming, admitted.promise]);
+					resuming.catch(onPromptError(id, "resume"));
+				});
+				return success(id, "resume");
 			}
 
 			case "abort_and_prompt": {
@@ -2580,7 +2733,8 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model);
+				await session.setModel(model, command.role);
+				if (command.thinkingLevel !== undefined) session.setThinkingLevel(command.thinkingLevel);
 				return success(id, "set_model", model);
 			}
 
@@ -2596,6 +2750,16 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				await session.modelRegistry.awaitBackgroundRefresh();
 				const models = session.getAvailableModels().map(serializeRpcModel);
 				return success(id, "get_available_models", { models });
+			}
+
+			case "get_model_picker": {
+				const limit = command.limit ?? DEFAULT_MODEL_PICKER_LIMIT;
+				if (!Number.isInteger(limit) || limit < 1) {
+					return error(id, "get_model_picker", "`limit` must be a positive integer.");
+				}
+				await session.modelRegistry.awaitBackgroundRefresh();
+				modelPicker ??= new RpcModelPicker(session);
+				return success(id, "get_model_picker", modelPicker.query(command.query ?? "", limit));
 			}
 
 			case "list_mixtures": {
@@ -3018,7 +3182,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
 		logger.error("RPC output delivery failed", { error: String(failure) });
 		dictationBridge?.dispose();
-		void session.dispose().finally(() => process.exit(1));
+		void session
+			.dispose()
+			.finally(() => disposeLocalMcpHost())
+			.finally(() => process.exit(1));
 	});
 	const readyFrame: RpcReadyFrame = {
 		type: "ready",
@@ -3132,7 +3299,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	class RpcExtensionUIContext implements ExtensionUIContext {
 		readonly supportsEditor = true;
-		/** Set by `set_ask_dialog`; hosts that never opt in keep the select/editor ask fallback. */
+		/** Set by `set_ask_dialog`; extension ask dialogs use select/editor until the host opts in. */
 		askDialogEnabled = false;
 		formDialogEnabled = false;
 
@@ -3150,7 +3317,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		get formDialog(): ExtensionUIContext["formDialog"] {
 			if (!this.formDialogEnabled) return undefined;
 			return (html, dialogOptions) =>
-				requestRpcFormDialog(this.pendingRequests, this.output, parseHtmlForm(html), dialogOptions);
+				requestRpcFormDialog(
+					this.pendingRequests,
+					this.output,
+					parseHtmlForm(html),
+					dialogOptions,
+					frameEncoder.maxIntactFrameBytes,
+				);
 		}
 
 		select(
@@ -3480,8 +3653,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			jobEvents.dispose();
 			await liveBridge.stop();
 			await session.dispose();
+			// Releasing the session's leases starts private unit shutdown, but
+			// process.exit() cannot await the host's registered exit callback.
+			await disposeLocalMcpHost();
 		} catch (error) {
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
+			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();
@@ -3594,7 +3771,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		sessionChangesInProgress: () => sessionChangesInProgress > 0,
 		mcpManager: options.mcpManager,
 		builtinCommandAborts,
-		maxResponseBytes: () => frameEncoder.maxResponseBytes,
+		maxResponseBytes: () => frameEncoder.maxIntactFrameBytes,
 	});
 
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {

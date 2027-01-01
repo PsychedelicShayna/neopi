@@ -9,6 +9,7 @@
 import type { TspProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { formatTooltipKey, type KeyName } from "../key-hint-format";
 import { getKeybindings, type Keybinding } from "../keybindings";
+import { type EntryProvenance, provenanceColor, provenanceGlyph } from "../theme/provenance";
 import { card, kbd, keyNames, list, node, row, span, text } from "./describe";
 import type { NativeChild, NativeNode } from "./node";
 import { nativeButtons } from "./state";
@@ -21,6 +22,14 @@ export interface NativeHint {
 	/** Key ids (`"ctrl+o"`, `"escape"`); alternatives render side by side. */
 	readonly keys: readonly KeyName[];
 	readonly label: string;
+	readonly provenance?: EntryProvenance;
+}
+
+/** Keep the marker's semantic color independent of the label's style. */
+export function provenanceLabel(label: string, provenance: EntryProvenance | undefined, style?: string): TspSpan[] {
+	const spans = [span(label, style)];
+	if (provenance) spans.push(span(` ${provenanceGlyph(provenance)}`, provenanceColor(provenance)));
+	return spans;
 }
 
 /**
@@ -48,7 +57,7 @@ export function hintsRow(hints: readonly (NativeHint | undefined)[], key = "hint
 	for (const hint of hints) {
 		if (!hint) continue;
 		const group: NativeChild[] = hint.keys.map(k => kbd(k));
-		group.push(text([span(hint.label, "muted")]));
+		group.push(text(provenanceLabel(hint.label, hint.provenance, "muted")));
 		children.push(row(group, { gap: "xs", align: "center" }));
 	}
 	return node("row", { gap: "md", wrap: true, role: "omp.overlay.hints" }, children, key);

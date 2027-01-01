@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { embeddedAddonFiles } from "../scripts/embed-native";
 import packageJson from "../package.json" with { type: "json" };
-import { type EmbeddedAddon, extractEmbeddedAddons } from "../native/loader-state.js";
+import { type EmbeddedAddon, embeddedAddonPath, extractEmbeddedAddons } from "../native/loader-state.js";
 
 describe("native addon embedding", () => {
 	for (const [label, contents] of [
@@ -75,12 +75,11 @@ describe("native addon embedding", () => {
 					variant: "default",
 					filename: "pi_natives.win32-arm64.node",
 					size: addon.length,
-					sha256,
+					hash: sha256,
 					zstdPath: path.join(await fs.realpath(outDir), "pi_natives.win32-arm64.node.zst"),
 				},
 			]);
-			// Each build extracts under its content hash so same-size addons from other builds never collide.
-			const extracted = path.join(cacheDir, `pi_natives.win32-arm64.${sha256.slice(0, 16)}.node`);
+			const extracted = embeddedAddonPath(cacheDir, embeddedAddon.files[0]);
 			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([extracted]);
 			expect(await Bun.file(extracted).text()).toBe(addon);
 		} finally {
@@ -133,16 +132,16 @@ describe("native addon embedding", () => {
 					stderr: "ignore",
 				});
 				expect(await child.exited).toBe(0);
-				const extracted = (await fs.readdir(path.join(cache, packageJson.version)))
-					.filter(filename => filename.endsWith(".node"))
+				const extracted = (await fs.readdir(path.join(cache, packageJson.version), { recursive: true }))
+					.filter(file => file.endsWith(".node"))
 					.sort();
 				const expectedVariants = variant === "modern" ? ["modern", "baseline"] : ["baseline"];
 				expect(extracted).toEqual(
 					expectedVariants
 						.map(selected => {
 							const contents = `fake ${selected} PI_NATIVES_VERSION_STAMP:${packageJson.version}\0`;
-							const hash = Bun.CryptoHasher.hash("sha256", contents, "hex").slice(0, 16);
-							return `pi_natives.${tag}-${selected}.${hash}.node`;
+							const hash = Bun.CryptoHasher.hash("sha256", contents, "hex");
+							return path.join(`embedded-${hash}`, `pi_natives.${tag}-${selected}.node`);
 						})
 						.sort(),
 				);

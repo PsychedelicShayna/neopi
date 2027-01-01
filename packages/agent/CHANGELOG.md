@@ -16,6 +16,25 @@
 - External advisor or IRC records no longer erase a quiet primary reply's in-flight snapshot before it finishes ([NeoCode #135](https://github.com/PsychedelicShayna/neocode/issues/135)).
 - Provider-native V2 compaction keeps user-authored custom prompts and operator notices when they serialize as developer messages, without retaining automatic harness notes as user prompts ([#221](https://github.com/PsychedelicShayna/neopi/issues/221)).
 
+### Fixed
+
+- Fixed DeepSeek DSML markup leaking into tool-call arguments (e.g. a `</｜DSML｜ parameter>` tail on an edit or bash command) being executed and replayed; the leaked tail is now cut before the call runs
+- Fixed DSML markup removed from a DeepSeek turn's text and reasoning still being sent back to the model on OpenRouter's Responses route, which replays the turn's original output items
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- Prevented oversized handoffs from reaching the provider by detecting when prepared context exceeds the target model’s context window.
+- Preserved provider error status, error identifiers, retry classification, and cancellation markers on failed or cancelled assistant turns.
+- Fixed speculative tool calls hanging when discarded or aborted before execution completed.
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Added standby tools support through `Agent.setStandbyTools()` and `AgentContext.standbyTools`, allowing tools to remain inactive until a request explicitly enables tool use.
+
 ## [19.0.0] - 2026-11-18
 
 ### Added

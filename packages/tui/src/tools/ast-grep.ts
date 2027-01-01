@@ -37,6 +37,8 @@ export interface AstGrepToolDetails {
 	fileCount: number;
 	filesSearched: number;
 	limitReached: boolean;
+	/** Omitted from results recorded before actionable pagination was available. */
+	nextSkip?: number;
 	parseErrors?: string[];
 	/** Total parse error count before {@link PARSE_ERRORS_LIMIT} capping. Omitted when no errors. */
 	parseErrorsTotal?: number;
@@ -77,6 +79,13 @@ function astGrepSubject(
 }
 
 const COLLAPSED_MATCH_LIMIT = PREVIEW_LIMITS.COLLAPSED_LINES * 2;
+
+/** Truncation hint; results recorded before `nextSkip` existed get the generic form. */
+function limitAdvice(nextSkip: number | undefined): string {
+	return nextSkip === undefined
+		? t("tools.common.limit_narrow_or_skip")
+		: t("tools.common.limit_next_page", { skip: nextSkip });
+}
 
 /** Render AST grep calls and results. */
 export const astGrepToolRenderer = {
@@ -162,7 +171,7 @@ export const astGrepToolRenderer = {
 
 		const extraLines: string[] = [];
 		if (limitReached) {
-			extraLines.push(uiTheme.fg("warning", t("tools.common.limit_narrow_or_skip")));
+			extraLines.push(uiTheme.fg("warning", limitAdvice(details?.nextSkip)));
 		}
 		if (details?.parseErrors?.length) {
 			extraLines.push(
@@ -261,7 +270,7 @@ export const astGrepToolRenderer = {
 			head,
 			body: compact<NativeChild>([
 				...describeGroupedOutput(kept),
-				limitReached && noteText(t("tools.common.limit_narrow_or_skip"), "warning"),
+				limitReached && noteText(limitAdvice(details?.nextSkip), "warning"),
 				parseNote,
 			]),
 			preview: { lines: COLLAPSED_MATCH_LIMIT },

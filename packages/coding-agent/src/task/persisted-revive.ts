@@ -464,11 +464,9 @@ async function openPersistedSubagent(spec: PersistedReviveSpec, expectedRef: Age
 		: sessionLocalModel
 			? [sessionLocalModel, ...(spawnModelPattern === undefined ? [] : [spawnModelPattern].flat())]
 			: spawnModelPattern;
-	// Older session files persisted the synthetic xd:// write transport in the
-	// enabled set. A read-only agent definition could never grant full write,
-	// so remove that transport name before replaying tools as explicit grants.
-	const revivedToolNames =
-		init.readOnly === true && init.tools.includes("write") ? init.tools.filter(name => name !== "write") : init.tools;
+	// A read-only contract cannot authorize file writes, even if its saved
+	// presentation included a write transport for mounted tools.
+	const revivedToolNames = init.readOnly ? init.tools.filter(name => name !== "write") : init.tools;
 	const artifactManager = spec.artifactManager;
 	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
 	// A restricted persisted contract must not consult process-global MCP
@@ -530,7 +528,7 @@ async function openPersistedSubagent(spec: PersistedReviveSpec, expectedRef: Age
 			expectedAgentRef: expectedRef,
 			taskDepth,
 			toolNames: revivedToolNames,
-			// `revivedToolNames` is the enabled set, devices included: keep those devices,
+			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
 			mountedToolNames: init.mountedTools,
 			outputSchema: init.outputSchema,
@@ -590,7 +588,7 @@ async function openPersistedSubagent(spec: PersistedReviveSpec, expectedRef: Age
 		// Clamp the active set to the persisted list: createAgentSession's
 		// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
 		// the original run didn't carry. Unknown/missing names are ignored.
-		await session.setActiveToolsByName([...revivedToolNames, ...session.getMountedXdevToolNames()]);
+		await session.setActiveToolsByName(revivedToolNames);
 		// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 		if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 		// Wire the extension runtime exactly as the live executor does. Without

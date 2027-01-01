@@ -6,13 +6,13 @@
  * (issue #118).
  *
  * Entering plan mode mirrors ACP `session/set_mode` for the session state and
- * the interactive `/plan` for the tool/model adjustments; an `xd://propose`
+ * the interactive `/plan` for the tool/model adjustments; a `propose`
  * submission is answered through the shared approve/refine branches. The
  * proposal handler is installed only by `set_mode`, so a host that never sends
  * it keeps the pre-existing behavior.
  */
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import {
 	type PlanPreviousModel,
@@ -33,7 +33,7 @@ import {
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import type { PlanModeState } from "../../plan-mode/state";
 import type { AgentSession, AgentSessionEvent, SessionChangeOrigin } from "../../session/agent-session";
-import { isMountableUnderXdev } from "../../tools/xdev";
+import { isMountableAsToolCommand } from "../../tools/tool-commands";
 import type {
 	RpcMode,
 	RpcModeChangedFrame,
@@ -268,7 +268,7 @@ export class RpcPlanModeController {
 		const hostMountableTools = new Set(
 			hostTools.filter(name => {
 				const tool = session.getToolByName(name);
-				return tool !== undefined && isMountableUnderXdev(tool);
+				return tool !== undefined && isMountableAsToolCommand(tool);
 			}),
 		);
 		// Plan state lands before the tool partition: under Code Mode the direct
@@ -323,7 +323,7 @@ export class RpcPlanModeController {
 		const owned = this.#owned;
 		const planModel = this.#liveModel();
 		const planTools = session.getEnabledToolNames();
-		const planMounted = session.getMountedXdevToolNames();
+		const planMounted = session.getMountedToolCommandNames();
 		if (owned?.model) await this.#restorePrePlanModel(owned.model);
 
 		session.setPlanProposalHandler(null);
@@ -351,12 +351,12 @@ export class RpcPlanModeController {
 			const tool = session.getToolByName(name);
 			return (
 				tool !== undefined &&
-				isMountableUnderXdev(tool) &&
+				isMountableAsToolCommand(tool) &&
 				(!owned.hostMountableTools.has(name) || previouslyMounted.has(name))
 			);
 		});
 		const currentHostTools = session.getEnabledToolNames().filter(name => session.hasRpcHostTool(name));
-		const currentMountedHostTools = session.getMountedXdevToolNames().filter(name => session.hasRpcHostTool(name));
+		const currentMountedHostTools = session.getMountedToolCommandNames().filter(name => session.hasRpcHostTool(name));
 		return session.restoreNonMCPToolPresentation(
 			[
 				...owned.tools.enabled.filter(name => !capturedHostTools.has(name)),
@@ -382,7 +382,7 @@ export class RpcPlanModeController {
 			}
 		}
 		const enabled = session.getEnabledToolNames();
-		const current = session.getMountedXdevToolNames();
+		const current = session.getMountedToolCommandNames();
 		if (
 			enabled.length === tools.length &&
 			enabled.every((name, index) => name === tools[index]) &&
@@ -484,7 +484,7 @@ export class RpcPlanModeController {
 		const live = this.#liveModel();
 		if (
 			!live ||
-			!modelsAreEqual(live.model, change.applied.model) ||
+			!routedModelsAreEqual(live.model, change.applied.model) ||
 			live.thinkingLevel !== change.applied.thinkingLevel
 		) {
 			return;

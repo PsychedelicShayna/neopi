@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -6,6 +7,7 @@ import {
 	LiveSessionController,
 	type LiveSessionControllerOptions,
 } from "@oh-my-pi/pi-coding-agent/live/controller";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -1365,6 +1367,97 @@ describe("LiveSessionController with a caller-owned peer", () => {
 		expect(phases.slice(phases.indexOf("muted"))).toEqual(["muted"]);
 		session.toggleMute();
 		expect(phases.at(-1)).toBe("working");
+		await session.stop();
+	});
+
+	it("hands the voice the answer when the run pauses on background work", async () => {
+		let onEvent: ((event: LiveServerEvent) => void) | undefined;
+		const sent: Extract<LiveClientMessage, { type: "delegation.context.append" }>[] = [];
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		let emit: ((event: AgentSessionEvent) => void) | undefined;
+		const agentSession = {
+			modelRegistry: { authStorage: {} },
+			settings: Settings.isolated(),
+			sessionId: "s1",
+			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+				emit = listener;
+				return () => {};
+			},
+			messages: [],
+			sessionManager: { getCwd: () => process.cwd(), allocateArtifactPath: async () => ({}) },
+			sendCustomMessageWithReceipt: () => ({
+				accepted: Promise.resolve(),
+				completed: Promise.resolve(true),
+				cancel: () => false,
+			}),
+		} as unknown as LiveSessionControllerOptions["session"];
+		const phases: string[] = [];
+		const session = new LiveSessionController({
+			session: agentSession,
+			extractAssistantText: message =>
+				(message.content as { type: string; text?: string }[]).map(block => block.text ?? "").join(""),
+			sdpOffer: "v=0 offer",
+			includeVoiceNote: () => false,
+			delegationDelivery: () => "interrupt",
+			createTransport: options => {
+				onEvent = options.callbacks.onEvent;
+				return {
+					connect: async () => {},
+					setMuted: async () => {},
+					send: async message => {
+						if (message.type !== "delegation.context.append") return;
+						sent.push(message);
+						if (sent.length === 1) first.resolve();
+						if (sent.length === 2) second.resolve();
+					},
+					close: async () => {},
+					pushAudio: () => false,
+					sdpAnswer: "v=0 answer",
+				};
+			},
+			callbacks: {
+				onPhase: phase => phases.push(phase),
+				onLevels: () => {},
+				onTranscript: () => {},
+				onTerminal: () => {},
+			},
+		});
+		await session.start();
+		const delegate = async (id: string, text: string) => {
+			onEvent!({ type: "turn.done", turn: { role: "user", transcript: text } });
+			onEvent!({ type: "delegation.created", item: { type: "delegation", target: "client", id, content: [] } });
+			await Promise.resolve();
+			expect(phases.at(-1)).toBe("working");
+		};
+		const answer = (text: string) =>
+			[{ role: "assistant", content: [{ type: "text", text }] }] as unknown as AgentMessage[];
+
+		await delegate("d1", "how is the work going?");
+		// The session continuing the model's own work (a retry) is no answer yet.
+		emit!({ type: "agent_pause", messages: answer("Retrying."), yielded: false, awaiting: false });
+		// The model answered; subagents it started keep the run open, so no `agent_end` comes now.
+		const progress = answer("Two of five tasks are done.");
+		emit!({ type: "agent_pause", messages: progress, yielded: true, awaiting: true, hasFinalResponse: true });
+		await first.promise;
+		expect(sent[0]?.content[0]?.text).toContain("Two of five tasks are done.");
+		expect(phases.at(-1)).not.toBe("working");
+		// The run's end, much later, must not repeat the answer the voice already has.
+		emit!({ type: "agent_end", messages: progress });
+		await delegate("d2", "and now?");
+		emit!({
+			type: "agent_pause",
+			messages: answer("All five are done."),
+			yielded: true,
+			hasFinalResponse: true,
+			awaiting: false,
+		});
+		await second.promise;
+
+		expect(sent.map(message => [message.delegation_item_id, message.content?.[0]?.text])).toEqual([
+			["d1", expect.stringContaining("Two of five tasks are done.")],
+			["d2", expect.stringContaining("All five are done.")],
+		]);
 		await session.stop();
 	});
 });

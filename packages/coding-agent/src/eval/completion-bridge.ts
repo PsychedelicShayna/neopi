@@ -12,11 +12,14 @@
  * in, text (or, with `schema`, a structured object) out.
  */
 
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { Snowflake } from "@oh-my-pi/pi-utils";
+import { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
+import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import {
 	cfgEffortPolicyMode,
@@ -70,10 +73,6 @@ export const EVAL_COMPLETION_BRIDGE_NAME = "__completion__";
 const STRUCTURED_TOOL_NAME = "respond";
 
 type CompletionTier = "smol" | "default" | "slow";
-
-function isCompletionTier(value: string): value is CompletionTier {
-	return value === "smol" || value === "default" || value === "slow";
-}
 
 const TIER_TO_PATTERN: Record<CompletionTier, string> = {
 	smol: "@smol",
@@ -445,6 +444,40 @@ function reasoningForTier(tier: CompletionTier, model: Model<Api>): Effort | und
 	return efforts.includes(Effort.High) ? Effort.High : efforts[efforts.length - 1];
 }
 
+/** Whether `value` names one of the fixed completion tiers rather than a model agent. */
+function isCompletionTier(value: string): value is CompletionTier {
+	return value === "smol" || value === "default" || value === "slow";
+}
+
+/**
+ * Resolve a user-tagged model agent (`m<N>`) to its candidate. The agent's
+ * definition pins the exact `provider/id[:level]` the user tagged, so the
+ * candidate inherits that selector's effort. Returns nothing when the name is
+ * unknown or its pinned model is unavailable.
+ */
+function resolveTaggedAgentCandidates(agentName: string, session: ToolSession): CompletionCandidate[] {
+	const modelRegistry = session.modelRegistry;
+	if (!modelRegistry) return [];
+	const available = modelRegistry.getAvailable();
+	if (available.length === 0) return [];
+	const agent = session.getSessionAgents?.().find(candidate => candidate.name === agentName);
+	const selector = agent?.model?.[0];
+	if (!selector) return [];
+	const resolved = resolveModelOverride([selector], modelRegistry, session.settings);
+	if (!resolved.model) return [];
+	const level = resolved.thinkingLevel ?? agent?.thinkingLevel;
+	const reasoning = reasoningForCandidate("default", resolved.model, concreteThinkingLevel(level));
+	return [
+		{
+			selector,
+			model: resolved.model,
+			...reasoning,
+			origin: level === undefined ? "default" : "manual",
+			selection: level === AUTO_THINKING ? { mode: "auto" } : undefined,
+		},
+	];
+}
+
 async function executeCompletion(
 	prompt: string,
 	label: { tier?: CompletionTier; selector?: string },
@@ -454,6 +487,7 @@ async function executeCompletion(
 	session: ToolSession,
 	signal: AbortSignal,
 	attempts: CompletionAttempt[],
+	rawBuffer: RawSseDebugBuffer,
 ): Promise<EvalCompletionResult> {
 	const registry = session.modelRegistry;
 	if (!registry) throw new ToolError("completion() has no model registry.");
@@ -571,7 +605,7 @@ async function executeCompletion(
 			if (!apiKey) {
 				attempt.outcome = "no-credentials";
 				lastError = new ToolError(
-					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another tier.`,
+					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another model.`,
 				);
 				continue;
 			}
@@ -589,6 +623,13 @@ async function executeCompletion(
 					reasoning,
 					disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
+					// Capture this request's raw provider frames (SSE / synthesized WS
+					// frames): the local buffer backs the on-error dump; the session
+					// buffer surfaces the same frames in `/debug`.
+					onSseEvent: (event, model) => {
+						rawBuffer.recordEvent(event, model);
+						session.rawSseDebugBuffer?.recordEvent(event, model);
+					},
 				},
 				{ telemetry, oneshotKind: "eval_completion" },
 			);
@@ -672,29 +713,65 @@ export async function runEvalCompletion(
 	}
 	const { prompt, model: requested = "default", system, schema } = parsed;
 	const tier = isCompletionTier(requested) ? requested : undefined;
+	const tagged = /^m\d+$/.test(requested);
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
-		: resolveSelectorCandidates(requested, options.session);
+		: tagged
+			? resolveTaggedAgentCandidates(requested, options.session)
+			: resolveSelectorCandidates(requested, options.session);
 	if (candidates.length === 0) {
 		throw new ToolError(
 			tier
 				? `completion() could not resolve a model for the "${tier}" tier. Configure modelRoles.${tier} or ensure a provider is available.`
-				: `completion() could not resolve model selector "${requested}". Use "smol", "default", "slow", provider/model[:effort], or @role[:effort].`,
+				: `completion() could not resolve model "${requested}". Use "smol", "default", "slow", a tagged agent (m<N>), provider/model[:effort], or @role[:effort].`,
 		);
 	}
 
-	return retainCompletionHandle("cmp", options, (signal, attempts) =>
-		executeCompletion(
-			prompt,
-			tier ? { tier } : { selector: requested },
-			system,
-			schema,
-			candidates,
-			options.session,
-			signal,
-			attempts,
-		),
-	);
+	return retainCompletionHandle("cmp", options, async (signal, attempts) => {
+		const rawBuffer = new RawSseDebugBuffer();
+		try {
+			return await executeCompletion(
+				prompt,
+				tier ? { tier } : tagged ? {} : { selector: requested },
+				system,
+				schema,
+				candidates,
+				options.session,
+				signal,
+				attempts,
+				rawBuffer,
+			);
+		} catch (error) {
+			// A user cancel is not a diagnostic failure; skip the dump.
+			if (!signal.aborted) {
+				const file = await dumpCompletionStream(rawBuffer, options.session);
+				if (file && error instanceof Error) {
+					error.message = `${error.message}\nStreamed provider frames written to ${file}.`;
+				}
+			}
+			throw error;
+		}
+	});
+}
+
+/**
+ * Persist a failed `completion()`'s captured provider frames to a `.log` file,
+ * preferring the session artifacts directory so it is discoverable and cleaned
+ * up with the session. Returns the path, or `null` when nothing was captured
+ * (e.g. a transport without raw-frame support) or the write failed.
+ */
+async function dumpCompletionStream(buffer: RawSseDebugBuffer, session: ToolSession): Promise<string | null> {
+	const text = buffer.toRawText();
+	if (!text.trim()) return null;
+	const dir = session.sessionManager?.getArtifactsDir?.() ?? os.tmpdir();
+	const file = path.join(dir, `completion-${Snowflake.next()}.sse.log`);
+	try {
+		await Bun.write(file, text, { mode: 0o600 });
+		return file;
+	} catch (error) {
+		logger.debug("completion() stream dump failed", { file, error });
+		return null;
+	}
 }
 
 /**

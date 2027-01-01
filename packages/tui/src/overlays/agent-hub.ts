@@ -15,6 +15,7 @@
  * Replaces the old SessionObserverOverlayComponent (ctrl+s observer).
  */
 import { t } from "@oh-my-pi/pi-utils/i18n";
+import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type {
 	TspPickerAction,
@@ -35,6 +36,7 @@ import {
 	type AgentActivityKind,
 	type AgentActivityRow,
 	activityRowsFromProgress,
+	activitySummaryLabel,
 } from "./agent-activity";
 import { formatKeyHint, type KeyId } from "../app-keybindings";
 import type { MessageRenderer } from "../chat/extension-types";
@@ -1610,7 +1612,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 					text([span(activityClock(activity.timestamp), "mono dim")]),
 					text([activityGlyphSpan(activity)]),
 					text([span(sanitizeDisplaySingleLine(name), "mono muted")]),
-					text(sanitizeDisplaySingleLine(activity.summary), { truncate: "end", grow: 1 }),
+					text(sanitizeDisplaySingleLine(activitySummaryLabel(activity)), { truncate: "end", grow: 1 }),
 				],
 				key,
 			);
@@ -1677,7 +1679,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			id: activity.id,
 			label: sanitizeDisplaySingleLine(title),
 			mono: activity.kind === "tool" || undefined,
-			detail: sanitizeDisplaySingleLine(activity.summary),
+			detail: sanitizeDisplaySingleLine(activitySummaryLabel(activity)),
 			icon: ACTIVITY_KIND_ICON[activity.kind],
 			dot: activity.status === "pending" ? "pending" : undefined,
 			tone,
@@ -1971,7 +1973,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		if (model) facts.push({ k: t("settings.tab.model.label"), v: model });
 		const current = progress?.currentTool
 			? `${progress.currentTool}${progress.currentToolArgs ? `${dot}${progress.currentToolArgs}` : ""}`
-			: (progress?.lastIntent ?? ref.activity);
+			: progress?.lastIntent === undefined
+				? ref.activity
+				: toolIntentLabel(progress.lastIntent);
 		if (current) {
 			const value = [span(sanitizeDisplaySingleLine(current))];
 			if (progress?.retryState) {
@@ -2055,7 +2059,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			"item",
 			{
 				label,
-				detail: sanitizeDisplaySingleLine(activity.summary),
+				detail: sanitizeDisplaySingleLine(activitySummaryLabel(activity)),
 				value: [span(activityClock(activity.timestamp), "dim")],
 			},
 			undefined,
@@ -2426,7 +2430,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			`${cursor} ${theme.fg("dim", activityClock(activity.timestamp))} ${activityGlyph(activity)} ` +
 			`${roleBadge}${theme.bold(agent)} ${theme.fg(activity.kind === "response" ? "success" : "muted", title)}`;
 		const available = Math.max(1, width - visibleWidth(prefix) - visibleWidth(theme.sep.dot));
-		return `${prefix}${theme.fg("dim", theme.sep.dot)}${sanitizeLine(activity.summary, available)}`;
+		return `${prefix}${theme.fg("dim", theme.sep.dot)}${sanitizeLine(activitySummaryLabel(activity), available)}`;
 	}
 	#renderTable(width: number, termHeight: number): string[] {
 		this.#hitRows.length = 0;
@@ -2724,7 +2728,9 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 
 		const current = progress?.currentTool
 			? `${progress.currentTool}${progress.currentToolArgs ? ` · ${progress.currentToolArgs}` : ""}`
-			: (progress?.lastIntent ?? ref.activity);
+			: progress?.lastIntent === undefined
+				? ref.activity
+				: toolIntentLabel(progress.lastIntent);
 		if (current) {
 			section(t("overlays.agent_hub.current_section"));
 			addWrapped(current);
@@ -2797,7 +2803,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			for (const event of activity) {
 				const title = sanitizeLine(event.kind === "tool" ? (event.toolName ?? event.title) : event.title, width);
 				const prefix = `${theme.fg("dim", activityClock(event.timestamp))} ${activityGlyph(event)} ${theme.fg("muted", title)} `;
-				add(`${prefix}${sanitizeLine(event.summary, Math.max(1, width - visibleWidth(prefix)))}`);
+				add(`${prefix}${sanitizeLine(activitySummaryLabel(event), Math.max(1, width - visibleWidth(prefix)))}`);
 			}
 		}
 		const maxScroll = Math.max(0, lines.length - rows);

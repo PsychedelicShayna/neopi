@@ -34,6 +34,7 @@ export const STATUS_LINE_SEGMENT_IDS = [
 	"irc_unread",
 	"irc_unread_k",
 	"irc_unread_hex",
+	"tree",
 ] as const;
 
 /** The forms of the unviewed-IRC counter: decimal, thousands, hexadecimal. */

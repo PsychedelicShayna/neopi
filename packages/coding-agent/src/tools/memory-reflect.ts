@@ -4,8 +4,8 @@ import { logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { ensureBankExists } from "../hindsight/bank";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { MEMORY_TOOL_REFS } from "../memory-backend/tool-names";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
-import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -26,7 +26,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 			"tools/reflect.md",
 			reflectDescription,
 			{
-				toolRefs: sessionMemoryToolRefs(this.session),
+				toolRefs: MEMORY_TOOL_REFS,
 			},
 			{ cwd: this.session.cwd },
 		);

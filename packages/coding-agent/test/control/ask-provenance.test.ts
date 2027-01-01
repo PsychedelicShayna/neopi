@@ -345,6 +345,10 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 	let focused: Component = editor;
 	const ctx = {
 		session,
+		settings,
+		configureDialogEditor: (input: CustomEditor) => {
+			input.requestRender = () => ctx.ui.requestRender();
+		},
 		sessionManager: manager,
 		editor,
 		editorContainer,

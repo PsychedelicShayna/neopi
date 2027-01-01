@@ -2,8 +2,8 @@ import { type } from "@oh-my-pi/omptype";
 
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { MEMORY_TOOL_REFS } from "../memory-backend/tool-names";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
-import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -27,7 +27,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 			"tools/memory-edit.md",
 			memoryEditDescription,
 			{
-				toolRefs: sessionMemoryToolRefs(this.session),
+				toolRefs: MEMORY_TOOL_REFS,
 			},
 			{ cwd: this.session.cwd },
 		);

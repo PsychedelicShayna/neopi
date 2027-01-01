@@ -4,7 +4,13 @@ import * as path from "node:path";
 import { readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { getBaseConfigRoot, normalizeProfileName, resolveProfileEnv, setProfile } from "@oh-my-pi/pi-utils/dirs";
+import {
+	getBaseConfigRoot,
+	getBrowserRelayInstallRegistryFile,
+	normalizeProfileName,
+	resolveProfileEnv,
+	setProfile,
+} from "@oh-my-pi/pi-utils/dirs";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import {
 	defaultUpdateChannel,
@@ -330,6 +336,22 @@ async function applyRelease(
 			else await saveState(executable, next);
 		},
 	});
+	if (await Bun.file(getBrowserRelayInstallRegistryFile()).exists()) await syncRelayAfterVerifiedUpdate(executable);
+}
+
+/** Only the newly installed executable owns the new assets. A failed sync cannot undo a verified update. */
+export async function syncRelayAfterVerifiedUpdate(launcher: string): Promise<void> {
+	try {
+		const child = Bun.spawn([launcher, "browser-relay", "sync"], {
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "inherit",
+		});
+		const code = await child.exited;
+		if (code !== 0) process.stderr.write(`Browser relay sync exited with status ${code}.\n`);
+	} catch (error) {
+		process.stderr.write(`Browser relay sync failed: ${String(error)}\n`);
+	}
 }
 
 /** Only the hold owner's explicit config change releases a persisted hold on next launch. */

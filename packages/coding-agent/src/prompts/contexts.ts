@@ -97,12 +97,11 @@ export const systemPromptContextFixture = {
 	renderEmbeds: false,
 	autoGraph: false,
 	reactions: false,
-	xdevTools: [{ name: "report_issue", summary: "Report a defect.", dynamic: false }],
-	hasDynamicXdevTools: false,
-	xdevDocs: "Write a JSON request to xd://report_issue.",
+	mountedCommands: [{ name: "report_issue", summary: "Report a defect.", dynamic: false }],
+	hasDynamicToolCommands: false,
+	toolCommandDocs: "report_issue '<tool>: <concise description>'",
 	autoQaEnabled: false,
 	ovnfs: "ovnfs",
-	writeTransportOnly: false,
 	subagent: false,
 };
 

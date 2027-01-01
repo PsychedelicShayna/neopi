@@ -86,6 +86,24 @@ fn errno_code(error: &io::Error) -> String {
 
 // --- spawnRaw -------------------------------------------------------------
 
+#[cfg(any(windows, test))]
+const fn windows_spawn_flags(has_console: bool) -> u32 {
+	const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	if has_console {
+		CREATE_NEW_PROCESS_GROUP
+	} else {
+		CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+	}
+}
+
+#[test]
+fn windows_wrappers_inherit_an_existing_console_but_never_allocate_one() {
+	const NO_WINDOW: u32 = 0x0800_0000;
+	assert_eq!(windows_spawn_flags(true) & NO_WINDOW, 0);
+	assert_ne!(windows_spawn_flags(false) & NO_WINDOW, 0);
+}
+
 /// Options for `spawnRaw`.
 #[napi(object)]
 pub struct SpawnRawOptions {
@@ -132,9 +150,11 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 	#[cfg(windows)]
 	{
 		use std::os::windows::process::CommandExt;
-		const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+		// Console wrappers need the inherited console to keep their grandchildren's
+		// output on the pipe. Only suppress a new window when there is none to share.
+		// SAFETY: GetConsoleCP takes no pointers and returns zero without a console.
+		let has_console = unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } != 0;
+		command.creation_flags(windows_spawn_flags(has_console));
 	}
 	let mut child = command.spawn().map_err(|error| {
 		coded_error(env, &errno_code(&error), format!("spawnRaw {}: {error}", options.application))
@@ -422,6 +442,7 @@ struct FdIo(Arc<std::fs::File>);
 
 #[cfg(windows)]
 impl FdIo {
+	#[allow(clippy::unnecessary_wraps, reason = "mirrors the fallible unix constructor")]
 	fn new(fd: i64) -> io::Result<Self> {
 		use std::os::windows::io::FromRawHandle;
 		// SAFETY: the caller hands over ownership of the handle.

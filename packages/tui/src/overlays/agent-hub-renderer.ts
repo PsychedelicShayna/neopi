@@ -8,7 +8,7 @@ import { renderProgressBar } from "../components/progress-bar";
 import { renderTableRow } from "../components/table";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { ThemeColor } from "../theme/theme";
-import { type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { type AgentHubSession, type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { parseThinkingLevel } from "../thinking";
 import { activeShortModelSlugs } from "../render/model-slug";
 import { TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
@@ -213,12 +213,17 @@ function resolveModelBadge(
 	if (fallbackSelector) return resolveSelectorBadge(fallbackSelector, true, true, liveThinkingLevel);
 	const resolvedModel = progress?.resolvedModel ?? ref.history?.resolvedModel ?? serving?.selector;
 	if (resolvedModel) return resolveSelectorBadge(resolvedModel, false, false, liveThinkingLevel);
-	const model = ref.session?.model;
+	return ref.session ? liveBadge(ref.session) : undefined;
+}
+
+/** The model a live session points at now, with its reasoning level: what its composer names. */
+function liveBadge(session: AgentHubSession): ResolvedModelBadge | undefined {
+	const model = session.model;
 	if (!model) return undefined;
 	return {
 		model: model.id,
 		selector: `${model.provider}/${model.id}`,
-		level: model.thinking ? liveThinkingLevel : undefined,
+		level: model.thinking ? session.thinkingLevel : undefined,
 		fallback: false,
 	};
 }
@@ -231,7 +236,10 @@ export function shortModelSlugsFor(
 	rows: Iterable<{ ref: AgentRecordLike; observed: ObservableSession | undefined }>,
 ): ShortModelSlugs {
 	const selectors: (string | undefined)[] = [];
-	for (const { ref, observed } of rows) selectors.push(resolveModelBadge(ref, observed)?.selector);
+	for (const { ref, observed } of rows) {
+		selectors.push(resolveModelBadge(ref, observed)?.selector);
+		if (ref.session?.model) selectors.push(`${ref.session.model.provider}/${ref.session.model.id}`);
+	}
 	return activeShortModelSlugs(selectors);
 }
 
@@ -267,7 +275,19 @@ export function modelChip(
 	short?: ShortModelSlugs,
 ): ModelChip | undefined {
 	const badge = resolveModelBadge(ref, observed);
-	if (!badge) return undefined;
+	return badge && chipOf(badge, short);
+}
+
+/**
+ * The chip of the model a live session runs on now, as its composer names it: a switch shows at
+ * once, where {@link modelChip}'s attribution moves only once the new model answers a turn.
+ */
+export function liveModelChip(session: AgentHubSession, short?: ShortModelSlugs): ModelChip | undefined {
+	const badge = liveBadge(session);
+	return badge && chipOf(badge, short);
+}
+
+function chipOf(badge: ResolvedModelBadge, short: ShortModelSlugs): ModelChip {
 	return {
 		text: sanitizeDisplaySingleLine(modelLabel(badge, short)),
 		level: showsThinkingLevel(badge.level) ? badge.level : undefined,

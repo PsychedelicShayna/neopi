@@ -35,6 +35,7 @@ import {
 	COPY_SCOPE_KEY,
 	CopyScopePicker,
 	copyScopeLabel,
+	copyScopeProvenance,
 	copyScopeHint,
 	scopeCopyName,
 } from "../components/copy-to-scope";
@@ -440,14 +441,14 @@ function screenHints(screen: Screen): (NativeHint | undefined)[] {
 			return [
 				actionHint(["tui.select.up", "tui.select.down"], t("overlaysModel.advisorConfig.moveHint")),
 				actionHint("tui.select.confirm", t("overlaysModel.advisorConfig.selectHint")),
-				{ keys: [COPY_SCOPE_KEY], label: copyScopeLabel() },
+				{ keys: [COPY_SCOPE_KEY], label: copyScopeLabel(), provenance: copyScopeProvenance() },
 				{ keys: ["delete"], label: t("overlaysModel.advisorConfig.deleteHint") },
 				actionHint("tui.select.cancel", t("overlaysModel.advisorConfig.closeHint")),
 			];
 		case "detail":
 			return [
 				actionHint("tui.select.confirm", t("overlaysModel.advisorConfig.editFieldHint")),
-				{ keys: [COPY_SCOPE_KEY], label: copyScopeLabel() },
+				{ keys: [COPY_SCOPE_KEY], label: copyScopeLabel(), provenance: copyScopeProvenance() },
 				{ keys: ["delete"], label: t("overlaysModel.advisorConfig.deleteHint") },
 				actionHint("tui.select.cancel", t("overlaysModel.advisorConfig.backHint")),
 			];
@@ -836,7 +837,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			if (this.#cb.copyAdvisor && this.#cb.getSources)
 				rows.push({
 					id: "copy",
-					label: t("overlaysModel.advisorConfig.copyToScope"),
+					label: copyScopeLabel("plain"),
 					control: { k: "action", label: t("overlaysModel.advisorConfig.chooseFile"), act: "edit" },
 				});
 			if (this.#cb.copyPrompt)
@@ -1937,7 +1938,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			"list",
 			list,
 			t("overlaysModel.advisorConfig.rosterFooter", {
-				copy: copyScopeLabel(),
+				copy: copyScopeLabel("ansi"),
 				move: editorKeys("tui.select.up", "tui.select.down"),
 				confirm: editorKey("tui.select.confirm"),
 				cancel: editorKey("tui.select.cancel"),
@@ -2118,7 +2119,13 @@ export class AdvisorConfigOverlayComponent implements Component {
 				description: t("overlaysModel.advisorConfig.duplicateDescription"),
 			},
 			...(this.#cb.copyAdvisor && this.#cb.getSources
-				? [{ value: "copy", label: t("overlaysModel.advisorConfig.copyToScopeMenu") }]
+				? [
+						{
+							value: "copy",
+							label: t("overlaysModel.advisorConfig.copyToScopeMenu"),
+							provenance: copyScopeProvenance(),
+						},
+					]
 				: []),
 			...(this.#cb.copyPrompt
 				? [{ value: "copyPrompt", label: t("overlaysModel.advisorConfig.copyFullPrompt") }]
@@ -2149,7 +2156,7 @@ export class AdvisorConfigOverlayComponent implements Component {
 			"detail",
 			list,
 			t("overlaysModel.advisorConfig.detailsFooter", {
-				copy: copyScopeLabel(),
+				copy: copyScopeLabel("ansi"),
 				name: advisor.name,
 				confirm: editorKey("tui.select.confirm"),
 				cancel: editorKey("tui.select.cancel"),

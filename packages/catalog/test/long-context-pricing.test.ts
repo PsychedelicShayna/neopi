@@ -22,6 +22,11 @@ describe("long-context pricing tier", () => {
 	const tier = sol.cost.longContext;
 	if (!tier) throw new Error("gpt-5.6-sol lost its long-context tier");
 
+	it("prices the Sol tier at twice the input and 1.5x the output of the standard card", () => {
+		expect(standard).toMatchObject({ input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 });
+		expect(tier).toMatchObject({ input: 10, output: 45, cacheRead: 1, cacheWrite: 12.5 });
+	});
+
 	it("bills at standard rates at or below the input threshold", () => {
 		const input = tier.inputThreshold - 200_000;
 		const atThreshold = usage({ input, output: 10_000, cacheRead: 200_000, cacheWrite: 0 });

@@ -294,7 +294,7 @@ describe("Codex model discovery", () => {
 		}
 	});
 
-	it("applies GPT-6 / GPT-6.1 / GPT-6.2 pricing to discovered plain and worker routes", async () => {
+	it("applies GPT-6 / GPT-6.1 / GPT-6.2 / GPT-6.3 pricing to discovered plain and worker routes", async () => {
 		const fetchFn: typeof fetch = Object.assign(
 			async () =>
 				Response.json({
@@ -311,6 +311,8 @@ describe("Codex model discovery", () => {
 						"gpt-6.2-astra-wm",
 						"gpt-6.2-sol",
 						"gpt-6.2-sol-wm",
+						"gpt-6.3-astra",
+						"gpt-6.3-astra-wm",
 					].map(slug => ({
 						slug,
 						display_name: slug,
@@ -341,10 +343,16 @@ describe("Codex model discovery", () => {
 			"gpt-6.2-astra-wm",
 			"gpt-6.2-sol",
 			"gpt-6.2-sol-wm",
+			"gpt-6.3-astra",
+			"gpt-6.3-astra-wm",
 		]);
 		// GPT-6.1 Sol ships Ultrafast at Codex's 8x included-usage rate and GPT-6.2
-		// at 6x with Fast at 2x; GPT-6.1 Terra, GPT-6 Sol, and Luna have only Fast and Flex.
+		// at 6x with Fast at 2x; GPT-6.3 Astra has Fast at 2x and no Ultrafast; GPT-6.1 Terra, GPT-6 Sol, and Luna have only Fast and Flex.
 		const expected: Record<string, { cost: Model["cost"]; serviceTierCost: Model["serviceTierCost"] }> = {
+			"gpt-6.3-astra": {
+				cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
+				serviceTierCost: { flex: 0.5, priority: 2 },
+			},
 			"gpt-6.2-astra": {
 				cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
 				serviceTierCost: { flex: 0.5, priority: 2, ultrafast: 6 },
@@ -535,7 +543,7 @@ describe("Codex model discovery", () => {
 		}
 	});
 
-	it("keeps bundled display names over Codex's slug-style display_name", async () => {
+	it("names discovered rows with the bundled spelling over Codex's slug-style display_name", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-codex-names-"));
 		// Codex reports `GPT-6.1-Sol` where every other surface (and the bundled
 		// row) says `GPT-6.1 Sol`; the composer chip flipped between the two once
@@ -558,6 +566,8 @@ describe("Codex model discovery", () => {
 					JSON.stringify({
 						models: [
 							{ slug: "gpt-6.1-sol", display_name: "GPT-6.1-Sol", supported_in_api: true },
+							// Not in the Codex static catalog; OpenAI ships the same id (#20167).
+							{ slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol", supported_in_api: true },
 							{ slug: "gpt-6.2-nova", display_name: "GPT-6.2-Nova", supported_in_api: true },
 						],
 					}),
@@ -579,7 +589,8 @@ describe("Codex model discovery", () => {
 
 			const names = Object.fromEntries(result.models.map(model => [model.id, model.name]));
 			expect(names["gpt-6.1-sol"]).toBe("GPT-6.1 Sol");
-			// Without a bundled row there is no other name to keep consistent with.
+			expect(names["gpt-6.2-sol"]).toBe("GPT-6.2 Sol");
+			// Without a bundled row anywhere there is no other name to keep consistent with.
 			expect(names["gpt-6.2-nova"]).toBe("GPT-6.2-Nova");
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });

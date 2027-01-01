@@ -40,6 +40,8 @@ The default call is `{ context, tasks: [{ task, solutionSpace?, agent? }] }`. Gi
 
 Read `tool://task` for the current schema and matching example. When intent tracing injects `i`, add it once at the root (e.g. `"i":"Mapping parser ownership"`), never per worker. `task.batch` and `task.steps` select the shape; the other settings below control which worker options are available.
 
+The per-worker `tools` field is available only when `eval.tools.enabled` is on (default off).
+
 `task.steps` (default off) swaps `task` for `steps: string[]` in the wire schema and tool description, in either shape: the model sees only one of the two. Runtime accepts either (internal callers, stale transcripts) but rejects an item carrying both.
 
 - **Batch shape** (`task.batch` on): `{ context, tasks: item[] }` — one subagent per item, all run under the same fan-out rules; there is no top-level agent field. `context` is **required** shared background rendered into every spawned subagent's system prompt (`CONTEXT` section); `agent`, `outputSchema`, and `schemaMode` are per item. `effort` is added only when its setting enables it; `isolated` additionally requires plan mode to be disabled.

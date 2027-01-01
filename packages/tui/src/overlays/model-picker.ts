@@ -75,6 +75,11 @@ export interface ModelPickerCallbacks {
 	 * (clamped to that model) as the session's thinking level. {@link onCancel} follows.
 	 */
 	onKeepThinking?: (level: ConfiguredThinkingLevel) => void;
+	/** Returns the rebuilt `--models` scope after the catalog moved; `undefined` keeps the current one. */
+	onCatalogRefreshed?: () =>
+		| ReadonlyArray<ScopedModelItem>
+		| undefined
+		| Promise<ReadonlyArray<ScopedModelItem> | undefined>;
 	/** The picker was dismissed. */
 	onCancel: () => void;
 }
@@ -139,7 +144,7 @@ const FROZEN_THINKING_STEPS: readonly ConfiguredThinkingLevel[] = [
 const THINKING_KEYS = ["left", "right"];
 
 /** The thinking slider for one model: its steps low to high, the shown step, and why it is frozen. */
-interface ThinkingSlider {
+export interface ThinkingSlider {
 	steps: readonly ConfiguredThinkingLevel[];
 	value: ConfiguredThinkingLevel;
 	disabled?: string;
@@ -171,6 +176,16 @@ function thinkingStep(
 	if (steps.includes(wanted)) return wanted;
 	if (wanted === AUTO_THINKING || wanted === ThinkingLevel.Off) return ThinkingLevel.Off;
 	return clampThinkingLevelForModel(model, wanted) ?? ThinkingLevel.Off;
+}
+
+/**
+ * `model`'s thinking slider showing `level` (clamped to its ladder; unset or inherit as its default level), frozen at
+ * off when it has no effort to pick. The alt+p picker's slider, and RPC's `get_model_picker` rows.
+ */
+export function thinkingSlider(model: Model, level: ConfiguredThinkingLevel | undefined): ThinkingSlider {
+	const { steps, disabled } = thinkingSteps(model);
+	if (disabled) return { steps, value: ThinkingLevel.Off, disabled };
+	return { steps, value: thinkingStep(model, steps, level) };
 }
 
 /** Footer hint for the active mode; keys resolve at render time so theme/keybinding changes apply. */
@@ -205,6 +220,7 @@ export class ModelPickerComponent implements Component {
 	#registry: ModelPickerRegistry;
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
 	#unsubscribeCatalogChanges?: () => void;
+	#catalogRevision = 0;
 	#browser: ModelBrowser;
 	#configError: string | undefined;
 	#hasChatCatalog = false;
@@ -316,17 +332,26 @@ export class ModelPickerComponent implements Component {
 			this.#browser.selectSelector(options.currentSelector);
 		}
 
-		// Observe background discovery without performing any refresh on open.
-		// A --models scope is registry-independent.
-		if (this.#scopedModels.length === 0) {
-			this.#unsubscribeCatalogChanges = this.#registry.subscribeCatalogChanges?.(() => {
+		// Opening is cache-only. Re-resolve --models when discovery publishes a new catalog.
+		this.#unsubscribeCatalogChanges = this.#registry.subscribeCatalogChanges?.(async () => {
+			const revision = ++this.#catalogRevision;
+			try {
+				if (callbacks.onCatalogRefreshed) {
+					const scope = await callbacks.onCatalogRefreshed();
+					if (revision !== this.#catalogRevision) return;
+					if (scope) this.#scopedModels = scope;
+				}
 				this.#syncFromRegistryState();
-				this.#tui.requestRender();
-			});
-		}
+			} catch (error) {
+				if (revision !== this.#catalogRevision) return;
+				this.#configError = error instanceof Error ? error.message : String(error);
+			}
+			this.#tui.requestRender();
+		});
 	}
 
 	dispose(): void {
+		this.#catalogRevision++;
 		this.#unsubscribeCatalogChanges?.();
 		this.#unsubscribeCatalogChanges = undefined;
 	}
@@ -503,16 +528,14 @@ export class ModelPickerComponent implements Component {
 		if (!levelFor || this.#mode() !== "session" || this.#browser.pickerSelected === null) return undefined;
 		const model = this.#browser.getSelected()?.model;
 		if (!model) return undefined;
-		const { steps, disabled } = thinkingSteps(model);
-		if (disabled) return { steps, value: ThinkingLevel.Off, disabled };
-		return { steps, value: thinkingStep(model, steps, this.#thinking ?? levelFor(model)) };
+		return thinkingSlider(model, this.#thinking ?? levelFor(model));
 	}
 
 	/** The pending level as picking `model` applies it; undefined when untouched or the model has no effort. */
 	#pendingThinking(model: Model): ConfiguredThinkingLevel | undefined {
 		if (this.#thinking === undefined || this.#mode() !== "session") return undefined;
-		const { steps, disabled } = thinkingSteps(model);
-		return disabled ? undefined : thinkingStep(model, steps, this.#thinking);
+		const slider = thinkingSlider(model, this.#thinking);
+		return slider.disabled ? undefined : slider.value;
 	}
 
 	/** Move the pending level one step along the highlighted model's slider, stopping at its ends. */

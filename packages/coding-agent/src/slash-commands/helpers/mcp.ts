@@ -158,7 +158,8 @@ async function withPreparedMcpConnection<T>(
 		// server saved by the TUI/reauth path.
 		manager.setAuthStorage(runtime.session.modelRegistry.authStorage);
 		const resolvedConfig = await manager.prepareConfig(config);
-		connection = await connectToServer(name, resolvedConfig);
+		// Live: these commands report what the server says now, not what the host's store remembers.
+		connection = await connectToServer(name, resolvedConfig, { live: true });
 		return await fn(connection);
 	} finally {
 		if (connection) {

@@ -339,8 +339,8 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 		return (this.#screen === "list" || this.#screen === "copy") && cx.supports("picker");
 	}
 
-	#title(): string {
-		if (this.#screen === "copy") return copyScopeLabel();
+	#title(format: "plain" | "ansi"): string {
+		if (this.#screen === "copy") return copyScopeLabel(format);
 		return t("overlaysModel.chainConfig.heading", {
 			unsaved: this.#dirty ? t("overlaysModel.chainConfig.unsavedSuffix") : "",
 			preview: this.#screen === "list" && this.#previewFocused ? t("overlaysModel.chainConfig.previewSuffix") : "",
@@ -351,7 +351,7 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 		if (this.#help.open) return this.#help.describe();
 		if (this.nativeSheet(cx) && this.#active instanceof SelectList) {
 			const list = this.#active;
-			const props = selectListPicker(list, { title: this.#title(), searchable: true });
+			const props = selectListPicker(list, { title: this.#title("plain"), searchable: true });
 			if (this.#screen === "copy") return picker({ ...props, subtitle: this.#notice || copyScopeHint() });
 			const canCopy = !this.isLocked && list.getSelectedItem()?.value.startsWith("chain:");
 			return picker(
@@ -361,7 +361,7 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 					subtitle: this.#notice || this.lockReason,
 					preview: "side",
 					actions: [
-						...(canCopy ? [pickerAction("copy", copyScopeLabel(), COPY_SCOPE_KEY)] : []),
+						...(canCopy ? [pickerAction("copy", copyScopeLabel("plain"), COPY_SCOPE_KEY)] : []),
 						...this.#section.pickerActions(),
 						...(props.actions ?? []),
 					],
@@ -401,7 +401,7 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 			list && this.#active instanceof SelectList && this.#active.getSelectedItem()?.value.startsWith("chain:");
 		const actions = [
 			this.#footerHint,
-			...(copy ? [`${COPY_SCOPE_KEY} ${copyScopeLabel()}`] : []),
+			...(copy ? [`${COPY_SCOPE_KEY} ${copyScopeLabel("ansi")}`] : []),
 			...(list ? [`Ctrl+S ${t("tui.scope.next")}`] : []),
 		].join(" · ");
 		const hints = menuHintLines(
@@ -412,7 +412,7 @@ export class ChainConfigOverlayComponent implements Component, ScopeView {
 		if (this.#notice) hints.unshift(truncateToWidth(theme.fg("warning", this.#notice), Math.max(1, width - 4)));
 		const bodyRows = Math.max(3, height - 5 - hints.length);
 		this.#bodyRowsLast = bodyRows;
-		const title = this.#title();
+		const title = this.#title("ansi");
 		this.#split.setNarrowPane(this.#screen === "list" ? undefined : "left");
 		this.#split.setSplitAt(this.#screen === "list" ? 0 : Number.MAX_SAFE_INTEGER);
 		this.#split.setHeight(bodyRows);

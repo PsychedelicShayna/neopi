@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { compileCascade } from "../scripts/compat-compiler/compile-cascade";
-import { AmbiguousOverlapError, globMatch, resolveCascade, resolveCascadeRules } from "../src/compat/cascade";
+import {
+	AmbiguousOverlapError,
+	globMatch,
+	resolveCascade,
+	resolveCascadeRules,
+	setRuntimeProviderRule,
+} from "../src/compat/cascade";
 import { clampsContextOverride, resolveMaxContextWindow } from "../src/compat/context-window";
 import { resolveCatalogAxes } from "../src/compat/resolve";
 import type { CompiledCascade, ResolveTarget } from "../src/compat/types";
@@ -320,6 +326,26 @@ describe("resolveCascade over committed rules", () => {
 });
 
 describe("context-window catalog axes", () => {
+	test("a runtime provider can gain, change and lose a context ceiling after an unscoped lookup", () => {
+		const base = getBundledModel("openai-codex", "gpt-6-astra");
+		if (!base) throw new Error("Expected the bundled openai-codex gpt-6-astra row");
+		const provider = "runtime-window-test";
+		const model = { ...base, provider, providerType: provider, maxContextWindow: undefined };
+		expect(resolveMaxContextWindow(model)).toBeUndefined();
+		expect(clampsContextOverride(model)).toBe(false);
+		try {
+			setRuntimeProviderRule(provider, { "max-context-window": 65536, "clamp-context-override": true });
+			expect(resolveMaxContextWindow(model)).toBe(65536);
+			expect(clampsContextOverride(model)).toBe(true);
+			setRuntimeProviderRule(provider, { "max-context-window": 32768 });
+			expect(resolveMaxContextWindow(model)).toBe(32768);
+			expect(clampsContextOverride(model)).toBe(false);
+		} finally {
+			setRuntimeProviderRule(provider, undefined);
+		}
+		expect(resolveMaxContextWindow(model)).toBeUndefined();
+	});
+
 	test("provider scoping agrees with full resolution across the bundled catalog", () => {
 		for (const provider of getBundledProviders()) {
 			for (const model of getBundledModels(provider)) {

@@ -428,7 +428,7 @@ export const cfgModelToolCallLoopGuardExemptTools = register({
 		group: "Thinking",
 		label: "Tool-Call Loop Exempt Tools",
 		description:
-			"Turns containing only these tools won’t trigger reminders. Use tool names or xd:// device names dispatched by write. Advisors share the list.",
+			"Turns using only these tools do not trigger reminders. Use tool or mounted command names. Advisors share the list.",
 	},
 });
 

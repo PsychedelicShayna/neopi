@@ -33,11 +33,11 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 		}
 		const host = createSettingsHost(Settings.isolated());
 		for (const [path, color, glyph] of [
-			["tui.renderEmbeds", "provenanceGold", "provenance.star"],
-			["tui.motion", "provenanceSilver", "provenance.star"],
-			["computer.backgroundFallback", "provenanceBronze", "provenance.star"],
+			["tui.renderEmbeds", "provenanceSilver", "provenance.star"],
+			["tui.motion", "provenanceBronze", "provenance.star"],
+			["computer.takeover", "provenanceGold", "provenance.star"],
 			["update.channel", "provenanceBronze", "provenance.star"],
-			["update.auto", "provenanceSilver", "provenance.star"],
+			["update.auto", "provenanceBronze", "provenance.star"],
 			["symbolBrandGlyph", "success", "provenance.moon"],
 			["irc.operator.directMessages", "provenancePurple", "provenance.moon"],
 			["settings.defaultScope", "provenancePurple", "provenance.moon"],
@@ -66,8 +66,8 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 		setLocale("es");
 		const provider = new CombinedAutocompleteProvider([...buildTuiBuiltinSlashCommands()], process.cwd());
 		for (const [name, color, glyph] of [
-			["commit", "provenanceGold", "provenance.star"],
-			["unpin", "provenanceSilver", "provenance.star"],
+			["commit", "provenanceSilver", "provenance.star"],
+			["unpin", "provenanceBronze", "provenance.star"],
 			["local", "provenanceBronze", "provenance.star"],
 			["subagents", "provenanceBronze", "provenance.star"],
 			["hub", "provenanceBronze", "provenance.star"],

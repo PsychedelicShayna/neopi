@@ -3,7 +3,7 @@
 		"tag": "v18.10.3+build.40993232157.1",
 		"commit": "4f821b135cda8a46ab7669c8522f9e58fe4a84d0"
 	},
-	"forkRevision": "c0b17f45c9125c34de1296d4cc59b9f365af24a9",
+	"forkRevision": "a33d23e1d29fb9decbee4c9f12376c3f716138ac",
 	"fork": {
 		"stable": {
 			"keybindings": [
@@ -69,6 +69,7 @@
 				"agent-definition-editor",
 				"agent-menu",
 				"author-generation",
+				"copy-to-scope",
 				"irc-client",
 				"moa-web-editor",
 				"model-folder-rules",
@@ -80,6 +81,7 @@
 				"personality-editor",
 				"proxy-admin",
 				"proxy-login",
+				"settings-inspector",
 				"settings-tool-catalogue",
 				"side-panel-filters",
 				"spawn-screen",
@@ -89,6 +91,18 @@
 		}
 	},
 	"upstream": [
+		{
+			"version": "19.1.1+pre-jsx",
+			"previous": "028f1d6b495425022db0a417e4bb134a919cfed3",
+			"through": "22cf5e8204fd1665b74bc49764faa8721efe917e",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": ["tree"],
+				"roles": [],
+				"composerShapes": [],
+				"features": ["shell-output-source"]
+			}
+		},
 		{
 			"version": "19.0.0",
 			"previous": "679691a78141de0dd6ba1b7a5d5c1b1d7d967a63",

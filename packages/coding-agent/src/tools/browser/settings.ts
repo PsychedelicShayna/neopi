@@ -45,7 +45,7 @@ export const cfgBrowserRelay = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Relay",
-		description: `Drive Chrome tabs, even signed-in ones. Run ${APP_NAME} browser-relay install, then load the extension in Chrome. PI_BROWSER_RELAY overrides this. Subagents need app: "relay".`,
+		description: `Drive Chrome tabs, including signed-in ones. Run ${APP_NAME} browser-relay install, then load the extension in Chrome. PI_BROWSER_RELAY=0 or 1 overrides this setting. Subagents need app: "relay" unless PI_BROWSER_RELAY=only.`,
 	},
 });
 
@@ -57,7 +57,7 @@ export const cfgBrowserRelayUrl = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Relay URL",
-		description: `${PRODUCT_NAME} browser relay endpoint (default http://127.0.0.1:9224).`,
+		description: "Override local relay discovery, for example to reach a relay forwarded from another machine.",
 	},
 });
 

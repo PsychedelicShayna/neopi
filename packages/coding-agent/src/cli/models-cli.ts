@@ -372,7 +372,8 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 			process.stderr.write(`${chalk.yellow(message)}\n`);
 		}
 		// A failed fetch otherwise looks identical to a provider with no models.
-		for (const { provider, status, error } of modelRegistry.getRuntimeDiscoveryFailures()) {
+		const failures = modelRegistry.getDiscoveryFailures({ runtimeOnly: action !== "refresh" });
+		for (const { provider, status, error } of failures) {
 			const detail = error?.replace(/\s+/g, " ").trim();
 			const message = t(locale, "cli.commands.models.discovery_failed", {
 				provider,

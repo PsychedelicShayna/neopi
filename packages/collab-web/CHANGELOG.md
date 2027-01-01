@@ -6,6 +6,17 @@
 
 - Collaboration guests can choose English or Spanish independently, with selected connection, session-end, composer, notification, and theme controls translated.
 
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Enhanced guest collaboration APIs: `GuestClient.sendPrompt` now supports sending images, while `sendResume`, `sendDeliverQueue`, and the `followUp` option enable continuing the host’s agent, interrupting it to deliver queued messages, or queueing a follow-up prompt.
+
+### Changed
+
+- Tool commands run inside a bash call render as nested cards under the bash card
+- Tool cards in shared sessions and HTML exports show brief intent labels instead of detailed ranking instructions.
+
 ## [19.0.0] - 2026-11-18
 
 ### Fixed

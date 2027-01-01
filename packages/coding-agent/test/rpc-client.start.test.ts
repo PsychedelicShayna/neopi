@@ -286,7 +286,7 @@ describe("RpcClient native private login", () => {
 describe("RpcClient.start", () => {
 	test("rejects when RPC process exits immediately", async () => {
 		using client = new RpcClient({
-			cliPath: path.join(import.meta.dir, "..", "src", "cli.ts"),
+			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
 			cwd: path.join(import.meta.dir, ".."),
 			provider: "__missing_provider__",
 			model: "claude-sonnet-4-5",

@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	readyV1 = `{"type":"ready","protocolVersion":1}`
-	readyV2 = `{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864}`
+	readyV1 = `{"type":"ready","capabilities":[],"protocolVersion":1}`
+	readyV2 = `{"type":"ready","capabilities":[],"protocolVersion":1,"supportedProtocolVersions":[1,2],"maxFrameBytes":1048576,"maxReassembledFrameBytes":67108864}`
 )
 
 // fakeServer is a scripted RPC server on in-memory pipes.

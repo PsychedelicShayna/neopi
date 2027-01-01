@@ -1,10 +1,11 @@
 ```
 {{#if py}}
-completion(prompt, *, model?="default"|"smol"|"slow"|"provider/model[:effort]"|"@role[:effort]", system?=None, schema?=None) → handle
+completion(prompt, *, model?="default"|"smol"|"slow"|"m<N>"|"provider/model[:effort]"|"@role[:effort]", system?=None, schema?=None) → handle
 {{else}}
-await completion(prompt, { model?: "default"|"smol"|"slow"|"provider/model[:effort]"|"@role[:effort]", system?, schema? }) → handle
+await completion(prompt, { model?: "default"|"smol"|"slow"|"m<N>"|"provider/model[:effort]"|"@role[:effort]", system?, schema? }) → handle
 {{/if}}
     Returns at once; `.wait()` returns text (parsed with `schema`). Stateless, no tools/history.
+    `model` accepts a tier, a pinned user tag (`m<N>`), a provider/model or an @role. The last two accept an effort suffix.
 {{#ifAll py js}}
     JS: ONE trailing object — `h = await completion(prompt, { model, system, schema })`; without `await`, `.id` is undefined. `.wait()` returns a Promise.
 {{else}}

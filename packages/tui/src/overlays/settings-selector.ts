@@ -1,4 +1,4 @@
-import { provenanceGlyph, provenanceSuffix, uiProvenanceSuffix } from "../theme/provenance";
+import { provenanceGlyph, provenanceSuffix, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { slugify } from "@oh-my-pi/pi-utils";
 import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -57,6 +57,7 @@ import { getTabBarTheme } from "../chrome/shared";
 import { type ComposerPreviewStatusSource, ComposerShapePreview } from "./composer-shape-preview";
 import { getComposerShapeOptions } from "./composer-shape-registry";
 import { bottomBorder, divider, row, topBorder } from "../chrome/overlay-box";
+import { sanitizeDisplayLineField, sanitizeDisplaySingleLine } from "./extensions/display-text";
 import { PluginSettingsComponent, type PluginSettingsHost } from "./plugin-settings";
 import { getSettingDef, getSettingsForTab, type SettingDef } from "./settings-defs";
 import { SnapcompactShapePreview } from "./snapcompact-shape-preview";
@@ -182,7 +183,12 @@ function settingsHintsNode(
 			break;
 	}
 	if (canScope) hints.unshift({ keys: ["ctrl+s", "ctrl+shift+s"], label: t("tui.scope.label") });
-	if (canInspect) hints.push({ keys: [DETAILS_KEY], label: t("settings.inspector.details") });
+	if (canInspect)
+		hints.push({
+			keys: [DETAILS_KEY],
+			label: t("settings.inspector.details"),
+			provenance: uiProvenance("features", "settings-inspector"),
+		});
 	return hintsRow([...hints, ...extra]);
 }
 
@@ -852,6 +858,14 @@ export interface SettingsRuntimeContext {
 	thinkingLevel: ThinkingLevel | undefined;
 	/** Available themes */
 	availableThemes: string[];
+	/**
+	 * Choices the host supplies for a setting that is drawn as a choice menu, by setting path; they
+	 * are shown in place of any the setting declares. Thinking levels, themes and composer shapes
+	 * keep their own choices, and a setting drawn any other way (toggles, plain enums,
+	 * multi-selects) does not read an entry. Do not supply one for a number setting: the native
+	 * page keeps that setting's declared steps.
+	 */
+	runtimeOptions?: ReadonlyMap<string, readonly SubmenuOption[]>;
 	/** Provider/source ids shown in /model. */
 	providers: string[];
 	/** Active model (api + id); resolves what the snapcompact `auto` shape maps to. */
@@ -1215,7 +1229,8 @@ export class SettingsSelectorComponent implements Component {
 		if (!this.#scopeLocked) {
 			hint += ` · ${formatKeyHint("ctrl+s")}/${formatKeyHint("ctrl+shift+s")} ${t("tui.scope.label")}`;
 		}
-		if (canInspect) hint += ` · ${formatKeyHint(DETAILS_KEY)} ${t("settings.inspector.details")}`;
+		if (canInspect)
+			hint += ` · ${formatKeyHint(DETAILS_KEY)} ${t("settings.inspector.details")}${uiProvenanceSuffix("features", "settings-inspector", true)}`;
 		return hint;
 	}
 
@@ -2621,10 +2636,11 @@ export class SettingsSelectorComponent implements Component {
 			def.options.some(option => option.value === "default")
 		)
 			return "default";
-		return rawValue;
+		// A stored value can name a choice that is gone: one an extension offered, or one typed into the settings file.
+		return this.#context.runtimeOptions?.has(path) ? sanitizeDisplaySingleLine(rawValue) : rawValue;
 	}
 
-	/** A submenu's choices: the declared ones, or the runtime ones (thinking levels, themes, composer shapes). */
+	/** A submenu's choices: the declared ones, the runtime ones (thinking levels, themes, composer shapes), or the host's `runtimeOptions`. */
 	#submenuOptions(def: SettingDef & { type: "submenu" }): readonly SubmenuOption[] {
 		if (def.path === "defaultThinkingLevel") {
 			// Prepend `auto`; the rest are the model's runtime-supported efforts.
@@ -2639,6 +2655,13 @@ export class SettingsSelectorComponent implements Component {
 			return this.#context.availableThemes.map(t => ({ value: t, label: t }));
 		}
 		if (def.path === "composer.shape") return getComposerShapeOptions();
+		// The host's choices can come from extensions.
+		const options =
+			this.#context.runtimeOptions?.get(def.path)?.map(option => ({
+				value: option.value,
+				label: sanitizeDisplaySingleLine(option.label),
+				description: sanitizeDisplayLineField(option.description),
+			})) ?? def.options;
 		if (def.customInput)
 			return [
 				{
@@ -2646,9 +2669,9 @@ export class SettingsSelectorComponent implements Component {
 					label: t("settings.selector.custom.label"),
 					description: t("settings.selector.custom.description"),
 				},
-				...def.options,
+				...options,
 			];
-		return def.options;
+		return options;
 	}
 
 	/**

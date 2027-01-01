@@ -34,6 +34,8 @@ import {
 	realTarget,
 	type SessionPathGuard,
 } from "../session/definition-artifacts";
+import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
+import { normalizeClaudeCodeToolName, normalizeToolNames } from "../tools/builtin-names";
 import { loadBundledAgents, parseAgent } from "./agents";
 import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 import type { AgentDefinition } from "./types";
@@ -69,7 +71,14 @@ interface AgentDirectory {
 	readDir?: string;
 	dir: string;
 	source: AgentSource;
-	ignoreModel?: boolean;
+	/** Frontmatter is the Claude Code dialect: drop `model:` and translate `tools:`. */
+	claudeDialect?: boolean;
+	/**
+	 * Plugin install path supplying these agents. `${CLAUDE_PLUGIN_ROOT}` /
+	 * `${OMP_PLUGIN_ROOT}` in the agent Markdown body are substituted with it
+	 * when the definition is loaded, not in bash (#20165).
+	 */
+	pluginRoot?: string;
 	foreignSessionPath?: SessionPathGuard;
 }
 
@@ -80,7 +89,8 @@ async function loadAgentsFromDir({
 	dir,
 	readDir = dir,
 	source,
-	ignoreModel,
+	claudeDialect,
+	pluginRoot,
 	foreignSessionPath,
 }: AgentDirectory): Promise<AgentDefinition[]> {
 	const entries = await fs.readdir(readDir, { withFileTypes: true }).catch(() => []);
@@ -105,7 +115,19 @@ async function loadAgentsFromDir({
 				}
 				const agent = parseAgent(readPath, await fs.readFile(real, "utf-8"), source, "warn");
 				agent.filePath = filePath;
-				if (ignoreModel) agent.model = undefined;
+				// Claude Code parity (#20165): plugin agents resolve
+				// ${CLAUDE_PLUGIN_ROOT} / ${OMP_PLUGIN_ROOT} in the Markdown
+				// body when the definition is loaded, not in bash.
+				if (pluginRoot !== undefined) agent.systemPrompt = substitutePluginRoot(agent.systemPrompt, pluginRoot);
+				if (claudeDialect) {
+					// Claude-format frontmatter: `model:` is a Claude alias, not an
+					// NeoPi selector, and `tools:` uses Claude names (#7966).
+					agent.model = undefined;
+					if (agent.tools) agent.tools = normalizeToolNames(agent.tools.map(normalizeClaudeCodeToolName));
+					// `parseAgent` inferred spawns from the untranslated names, so `Agent`
+					// (→ task) missed it; re-apply the same rule to the result.
+					if (agent.spawns === undefined && agent.tools?.includes("task")) agent.spawns = "*";
+				}
 				return agent;
 			} catch (error) {
 				logger.warn("Failed to read agent file", { filePath, error });
@@ -193,13 +215,9 @@ export async function discoverAgents(
 		if (a.scope === b.scope) return 0;
 		return a.scope === "project" ? -1 : 1;
 	});
-	const pluginModelDrops = await Promise.all(
-		// The `model:` dialect follows the plugin's declared manifest, not the
-		// registry that supplied it: foreign Claude roots (origin "claude") always
-		// use Claude aliases, and a NeoPi-installed or --plugin-dir root can still
-		// ship a `.claude-plugin` package. Claude-dialect frontmatter is dropped so
-		// its aliases are not misread as NeoPi selectors (#7966); NeoPi-native and
-		// Agent-Plugins-standard plugin agents keep their selectors (#12028).
+	const pluginClaudeDialect = await Promise.all(
+		// The manifest, not the installing registry, determines how to read model and tool names.
+		// Native and Agent-Plugins-standard agents retain their own selectors (#7966, #12028).
 		sortedPluginRoots.map(
 			async plugin => plugin.origin === "claude" || (await pluginUsesClaudeModelDialect(plugin.path)),
 		),
@@ -208,7 +226,8 @@ export async function discoverAgents(
 		orderedDirs.push({
 			dir: path.join(plugin.path, "agents"),
 			source: plugin.scope === "project" ? "project" : "user",
-			ignoreModel: pluginModelDrops[index],
+			claudeDialect: pluginClaudeDialect[index],
+			pluginRoot: plugin.path,
 		});
 	});
 

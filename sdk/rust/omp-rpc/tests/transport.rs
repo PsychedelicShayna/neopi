@@ -51,11 +51,11 @@ impl Server {
 }
 
 fn ready_v2() -> Value {
-	json!({"type": "ready", "protocolVersion": 1, "supportedProtocolVersions": [1, 2], "maxFrameBytes": 1_048_576, "maxReassembledFrameBytes": 67_108_864})
+	json!({"type": "ready", "capabilities": [], "protocolVersion": 1, "supportedProtocolVersions": [1, 2], "maxFrameBytes": 1_048_576, "maxReassembledFrameBytes": 67_108_864})
 }
 
 fn ready_v1() -> Value {
-	json!({"type": "ready"})
+	json!({"type": "ready", "capabilities": []})
 }
 
 fn connect(ready: Value, tools: Vec<HostTool>) -> (Client, Receiver<Event>, Server) {
@@ -153,7 +153,7 @@ fn next_event(events: &Receiver<Event>) -> Event {
 /// Waits until the reader stops, then returns the error a call reports.
 fn fatal_error(client: &Client, events: &Receiver<Event>) -> String {
 	while events.recv_timeout(Duration::from_secs(5)).is_ok() {}
-	match client.call(&GetStateCommand {}) {
+	match client.call(&GetStateCommand::default()) {
 		Err(Error::Protocol(message)) => message,
 		other => panic!("expected a protocol error, got {other:?}"),
 	}
@@ -275,7 +275,7 @@ fn fatal_error_fails_a_pending_call() {
 		server.send(&json!({"type": "rpc_chunk"}));
 		server
 	});
-	let error = client.call(&GetStateCommand {}).unwrap_err();
+	let error = client.call(&GetStateCommand::default()).unwrap_err();
 	assert!(
 		matches!(&error, Error::Protocol(message) if message == "Invalid RPC chunk metadata"),
 		"{error:?}"
@@ -294,9 +294,9 @@ fn negotiates_v2_with_the_advertised_limits() {
 #[test]
 fn stays_on_v1_unless_limits_match_exactly() {
 	for ready in [
-		json!({"type": "ready", "supportedProtocolVersions": [1, 2], "maxFrameBytes": 2_097_152, "maxReassembledFrameBytes": 67_108_864}),
-		json!({"type": "ready", "supportedProtocolVersions": [1, 2], "maxFrameBytes": 1_048_576}),
-		json!({"type": "ready", "supportedProtocolVersions": [1], "maxFrameBytes": 1_048_576, "maxReassembledFrameBytes": 67_108_864}),
+		json!({"type": "ready", "capabilities": [], "supportedProtocolVersions": [1, 2], "maxFrameBytes": 2_097_152, "maxReassembledFrameBytes": 67_108_864}),
+		json!({"type": "ready", "capabilities": [], "supportedProtocolVersions": [1, 2], "maxFrameBytes": 1_048_576}),
+		json!({"type": "ready", "capabilities": [], "supportedProtocolVersions": [1], "maxFrameBytes": 1_048_576, "maxReassembledFrameBytes": 67_108_864}),
 		ready_v1(),
 	] {
 		let (client, _events, mut server) = connect(ready, Vec::new());
@@ -960,7 +960,7 @@ fn call_deadline_covers_a_blocked_write() {
 	client.set_default_timeout(Duration::from_millis(300));
 	let error = within(Duration::from_secs(5), move || {
 		client.send(&big_ui_response()).unwrap();
-		client.call(&GetStateCommand {}).unwrap_err()
+		client.call(&GetStateCommand::default()).unwrap_err()
 	});
 	assert!(matches!(&error, Error::Timeout { command } if command == "get_state"), "{error:?}");
 }
@@ -1020,7 +1020,7 @@ fn fatal_error_closes_the_write_side() {
 		matches!(&error, Error::Protocol(message) if message.starts_with("Failed to decode RPC output")),
 		"{error:?}"
 	);
-	assert!(matches!(client.call(&GetStateCommand {}), Err(Error::Protocol(_))));
+	assert!(matches!(client.call(&GetStateCommand::default()), Err(Error::Protocol(_))));
 	let mut line = String::new();
 	assert_eq!(server.input.read_line(&mut line).unwrap(), 0, "{line}");
 }
@@ -1083,7 +1083,7 @@ fn spawn_stubborn_group(name: &str) -> (Client, libc::pid_t, libc::pid_t) {
 	let pid_file = std::env::temp_dir().join(format!("omp-rpc-{name}-{}", std::process::id()));
 	let _ = std::fs::remove_file(&pid_file);
 	// The leader neither reads stdin nor obeys SIGTERM, so teardown must escalate.
-	let script = r#"trap "" TERM; sleep 30 >/dev/null 2>&1 & echo $! > "$0"; printf '{"type":"ready"}\n'; exec sleep 60"#;
+	let script = r#"trap "" TERM; sleep 30 >/dev/null 2>&1 & echo $! > "$0"; printf '{"type":"ready","capabilities":[]}\n'; exec sleep 60"#;
 	let mut process = std::process::Command::new("sh");
 	process.arg("-c").arg(script).arg(&pid_file);
 	let (client, _events) = Client::spawn(process, ClientOptions::default()).unwrap();

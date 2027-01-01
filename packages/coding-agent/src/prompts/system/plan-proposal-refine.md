@@ -1,4 +1,4 @@
-Plan refinement requested. Update the plan file, then write {{title}} to xd://propose again when ready.
+Plan refinement requested. Update the plan file, then resubmit {{title}} with `propose`.
 {{#if feedback}}
 
 Reviewer feedback:

@@ -473,6 +473,22 @@ export const cfgTodoEager = register({
 	},
 });
 
+/** `todo.backend` value for omp's own todo list, with no extension backend. */
+export const NATIVE_TODO_BACKEND = "native";
+
+export const cfgTodoBackend = register({
+	id: "todo.backend",
+	type: "string",
+	default: NATIVE_TODO_BACKEND,
+	ui: {
+		tab: "tools",
+		group: "Todos",
+		label: "Todo Backend",
+		description: "Extension that the todo list is mirrored to; Native keeps it in the session only",
+		options: "runtime",
+	},
+});
+
 export const cfgTasksTodoClearDelay = register({
 	id: "tasks.todoClearDelay",
 	type: "number",
@@ -697,7 +713,7 @@ export const cfgGenerateImageEnabled = register({
 		group: "Available Tools",
 		label: "Generate Image",
 		description:
-			"Enable the generate_image tool (text-to-image generation and editing). Exposed as an xd:// device when tools.xdev is on.",
+			"Enable the generate_image tool (text-to-image generation and editing). Mounted as a tool command when tools.commands is on.",
 	},
 });
 
@@ -790,29 +806,40 @@ export const cfgComputerMaxHeight = register({
 	},
 });
 
-export const cfgComputerBackgroundFallback = register({
-	id: "computer.backgroundFallback",
+export const cfgComputerTakeover = register({
+	id: "computer.takeover",
 	type: "enum",
-	values: ["takeover", "refuse"] as const,
-	default: "takeover",
+	values: ["fallback", "foreground", "always", "refuse"] as const,
+	default: "fallback",
 	ui: {
 		tab: "tools",
 		group: "Computer",
-		label: "Computer Background Fallback",
-		description:
-			"Refuse blocks desktop input and focus-taking Computer actions. Takeover can retry unavailable background input and tries to restore focus where supported.",
+		label: "Computer Takeover",
+		description: "Choose when window input uses your real pointer and keyboard instead of background input.",
 		options: [
 			{
-				value: "takeover",
-				label: "Takeover",
+				value: "fallback",
+				label: "Fallback",
 				description:
-					"Retry eligible input in the foreground, then attempt to restore focus; keyboard focus may not return.",
+					"Background first; a call whose background route is unavailable briefly brings the target forward, then returns focus to your app (on macOS even if you kept typing). The agent may also ask for takeover on a call",
+			},
+			{
+				value: "foreground",
+				label: "Foreground",
+				description:
+					"NeoPi, never the agent, decides: take over input to a window already in front of you, and a call whose background route is unavailable; stay in the background otherwise",
+			},
+			{
+				value: "always",
+				label: "Always",
+				description:
+					"NeoPi, never the agent, decides: take over every window and element input call, bringing the target forward for that call and then returning focus to your app",
 			},
 			{
 				value: "refuse",
 				label: "Refuse",
 				description:
-					"Fail the call; nothing takes over, and the agent's own takeover, raise, activating open, desktop input and macOS menus (context menus, popup and menu buttons; they take your keyboard while open) are refused too",
+					"Never take over: a call whose background route is unavailable fails, and the agent's own takeover, raise, activating open, desktop input and macOS menus (context menus, popup and menu buttons; they take your keyboard while open) are refused too",
 			},
 		],
 	},
@@ -1113,65 +1140,65 @@ export const cfgAsyncWidgets = register({
 	},
 });
 
-export const cfgToolsXdev = register({
-	id: "tools.xdev",
+export const cfgToolsCommands = register({
+	id: "tools.commands",
 	type: "boolean",
 	default: true,
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Tools",
+		label: "Tool Commands",
 		description:
-			"Mount eligible tools under xd://; Off keeps them direct. Explicit lists with read but no write can use xd:// and local:// without normal file writes, unless host-restricted.",
+			"Mount eligible tools as Bash commands with --help. Without Bash, enabled tools remain available directly.",
 	},
 });
 
-export const cfgToolsXdevDocs = register({
-	id: "tools.xdevDocs",
+export const cfgToolsCommandDocs = register({
+	id: "tools.commandDocs",
 	type: "enum",
 	values: ["inline", "builtins", "catalog"] as const,
 	default: "catalog",
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Prompt Docs",
+		label: "Tool Command Prompt Docs",
 		description:
 			"Choose which mounted tools have full instructions included in the system prompt. Fewer instructions save space; omitted help can still be looked up.",
 		options: [
-			{ value: "inline", label: "All Devices", description: "Inline docs and schemas when space permits." },
+			{ value: "inline", label: "All Commands", description: "Inline help for every mounted command." },
 			{
 				value: "builtins",
 				label: "Built-ins Only",
 				description: "Inline built-in and pattern-matched docs that fit; fetch the rest on demand.",
 			},
-			{ value: "catalog", label: "Catalog Only", description: "List every device; fetch all docs on demand." },
+			{ value: "catalog", label: "Catalog Only", description: "List every command; run `--help` on demand." },
 		],
 	},
 });
 
-export const cfgToolsXdevInlineDevices = register({
-	id: "tools.xdevInlineDevices",
+export const cfgToolsCommandInline = register({
+	id: "tools.commandInline",
 	type: "array",
 	default: EMPTY_STRING_ARRAY,
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Inline Devices",
+		label: "Tool Command Inline Help",
 		description:
 			"In Built-ins Only, use glob patterns to include full docs for matching mounted tools when space allows. Other modes ignore these patterns.",
 	},
 });
 
-export const cfgToolsXdevNotices = register({
-	id: "tools.xdevNotices",
+export const cfgToolsCommandNotices = register({
+	id: "tools.commandNotices",
 	type: "boolean",
 	default: true,
 	ui: {
 		tab: "tools",
 		group: "Discovery & MCP",
-		label: "xd:// Mount Notices",
+		label: "Tool Command Mount Notices",
 		description:
-			"Show an `xd://: mounted …` notice when MCP or extension tools are mounted or unmounted. The model still learns of the change with its next prompt.",
+			"Show a notice when MCP or extension tools are mounted or unmounted as commands; the model still learns of the change with its next prompt.",
 	},
 });
 
@@ -1260,5 +1287,5 @@ export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
 	generateImage: cfgGenerateImageEnabled,
 	speechgen: cfgSpeechgenEnabled,
-	xdev: cfgToolsXdev,
+	toolCommands: cfgToolsCommands,
 });

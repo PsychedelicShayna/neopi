@@ -112,6 +112,10 @@ export interface HookEditorOptions {
 	saveOnEscape?: boolean;
 	/** Keep the editor open when submission is empty or whitespace-only. */
 	requireText?: boolean;
+	/** Called on the inner editor once it is built, e.g. to wire Vim mode's clipboard and cursor shape. */
+	configureEditor?: (editor: Editor) => void;
+	/** Vim-style modal editing in the inner editor; Escape then leaves Insert mode before it cancels. */
+	vimMode?: boolean;
 }
 
 /** Interactive multiline dialog used by hooks and the ask tool's Other response. */
@@ -137,6 +141,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	readonly #menuHistory: boolean;
 	readonly #escapeBack: boolean;
 	readonly #saveOnEscape: boolean;
+	readonly #vimMode: boolean | undefined;
 	readonly #requireText: boolean;
 	#editingExternal = false;
 	/** Head, field and action bar; every part but the editor (which describes itself) is fixed, so it is built once. */
@@ -177,7 +182,9 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 
 		// Editor
 		this.#editor = new Editor(getEditorTheme());
-		this.#editor.setVimMode(getMenuSearchVimMode());
+		options?.configureEditor?.(this.#editor);
+		this.#vimMode = options?.vimMode;
+		this.#editor.setVimMode(this.#vimMode ?? getMenuSearchVimMode());
 		if (this.#promptStyle) {
 			this.#editor.setBorderVisible(false);
 			this.#editor.setPromptGutter("> ");
@@ -353,7 +360,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 
 	handleInput(keyData: string): void {
 		if (this.#disposed) return;
-		this.#editor.setVimMode(getMenuSearchVimMode());
+		this.#editor.setVimMode(this.#vimMode ?? getMenuSearchVimMode());
 		const paste = this.#pasteHandler.process(keyData);
 		if (paste.handled) {
 			if (paste.pasteContent === undefined) return;
@@ -373,7 +380,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		}
 		const text = extractPrintableText(keyData);
 		const escape = matchesKey(keyData, "escape");
-		if (text === undefined && !(escape && this.#saveOnEscape) && matchesAppInterrupt(keyData)) {
+		if (text === undefined && !escape && matchesAppInterrupt(keyData)) {
 			this.#cancel();
 			return;
 		}
@@ -440,6 +447,11 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		this.dispose();
 		if (images?.length) this.#onCancelCallback(text, images);
 		else this.#onCancelCallback(text);
+	}
+
+	/** The inner editor, which holds the keys while the prompt is focused. */
+	activeEditor(): Editor {
+		return this.#editor;
 	}
 
 	/** Route non-bracketed paste transports (e.g. kitty's OSC 5522 enhanced clipboard)

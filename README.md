@@ -81,6 +81,12 @@ Everything below is in `nightly` today and absent from upstream Oh My Pi. Upstre
 
 For the history of committed fork work and its boundaries, see [docs/neopi-fork.md](docs/neopi-fork.md).
 
+## Using inherited tools
+
+Core tools live in the same namespace as `read` and `bash`. Pin the active set with `--tools read,edit,bash,…`; rarely used discoverable tools mount as bash commands when `tools.commands` is enabled — run `<tool> <args>` with the bash tool, and `<tool> --help` for schema-derived usage instead of schemas shipped on every request.
+
+`ast_edit` returns a _(proposed)_ card with the replacement count. The change is staged. The agent runs `resolve "<reason>"`; the TUI turns it into an **Accept** card and the disk move happens — atomic, all or nothing.
+
 ## Install from source
 
 Use a dedicated `npi` path. Never install this fork over another harness binary.

@@ -8,7 +8,7 @@
  * @property {EmbeddedAddonVariant} variant
  * @property {string} filename
  * @property {number} size Decompressed `.node` size in bytes.
- * @property {string=} sha256 Content hash of the decompressed addon; keys the extraction path and verifies fallbacks.
+ * @property {string} hash SHA-256 (hex) of the decompressed addon, for extraction identity and fallback verification.
  * @property {string} zstdPath Embedded zstd frame holding the addon bytes.
  */
 

@@ -9,15 +9,7 @@ import type { NativeNode } from "../native/node";
 import { col, md, node, span, text } from "../native/describe";
 import { hintsRow, type NativeHint, statusHintsRow } from "../native/overlay";
 
-export type OmfgPanelState =
-	| "generating"
-	| "validating"
-	| "confirming"
-	| "saving"
-	| "saved"
-	| "rejected"
-	| "aborted"
-	| "error";
+export type OmfgPanelState = "generating" | "validating" | "confirming" | "saving" | "rejected" | "aborted" | "error";
 
 /** States with work still in flight (the sheet head shows the live spinner). */
 const LIVE_STATES: Record<OmfgPanelState, boolean> = {
@@ -25,7 +17,6 @@ const LIVE_STATES: Record<OmfgPanelState, boolean> = {
 	validating: true,
 	confirming: true,
 	saving: true,
-	saved: false,
 	rejected: false,
 	aborted: false,
 	error: false,
@@ -41,7 +32,6 @@ export class OmfgPanelComponent extends OverlayPanel {
 	#state: OmfgPanelState = "generating";
 	#status = t("overlays.omfg_panel.generating_rule");
 	#preview = "";
-	#savedPath: string | undefined;
 	#errorMessage: string | undefined;
 	#closed = false;
 	readonly #complaint: string;
@@ -76,15 +66,6 @@ export class OmfgPanelComponent extends OverlayPanel {
 		if (this.#closed) return;
 		this.#state = state;
 		this.#status = status;
-		this.#errorMessage = undefined;
-		this.#rebuild();
-	}
-
-	markSaved(path: string): void {
-		if (this.#closed) return;
-		this.#state = "saved";
-		this.#savedPath = path;
-		this.#status = t("overlays.omfg_panel.saved_path", { path: `${path}` });
 		this.#errorMessage = undefined;
 		this.#rebuild();
 	}
@@ -174,15 +155,6 @@ export class OmfgPanelComponent extends OverlayPanel {
 						label: t("overlays.omfg_panel.cancel_command"),
 					},
 				]);
-			case "saved":
-				return statusHintsRow(
-					[
-						span(t("overlays.omfg_panel.registered_live", { success: `${theme.status.success}` }), "success"),
-						span(" · ", "muted"),
-						span(replaceTabs(this.#savedPath ?? "saved"), "path"),
-					],
-					[esc],
-				);
 			case "rejected":
 				return statusHintsRow(
 					[span(t("overlays.omfg_panel.not_saved", { warning: `${theme.status.warning}` }), "warning")],
@@ -217,15 +189,6 @@ export class OmfgPanelComponent extends OverlayPanel {
 				return theme.fg(
 					"muted",
 					t("overlays.omfg_panel.cancel_command_hint", { interruptKey: `${interruptKey()}` }),
-				);
-			case "saved":
-				return theme.fg(
-					"success",
-					t("overlays.omfg_panel.registered_dismiss_hint", {
-						success: `${theme.status.success}`,
-						replaceTabs: `${replaceTabs(this.#savedPath ?? "saved")}`,
-						esc: `${esc}`,
-					}),
 				);
 			case "rejected":
 				return theme.fg(

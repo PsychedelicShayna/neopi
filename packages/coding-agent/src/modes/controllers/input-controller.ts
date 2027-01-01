@@ -40,6 +40,7 @@ import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-messa
 import { extractImagePathFromText } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { HistorySearchComponent } from "@oh-my-pi/pi-tui/overlays/history-search";
 import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
+import { HtmlFormDialog } from "@oh-my-pi/pi-tui/html-form/dialog";
 import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
 import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
@@ -231,10 +232,10 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"cleanse",
 ]);
 
-/** The question after a `?` draft's sigil (the `/btw` shortcut), or undefined when the draft is not one. */
+/** A single leading `?` starts a side question. `??` remains ordinary input. */
 function parseBtwShortcutInput(text: string): string | undefined {
 	const trimmed = text.trimStart();
-	return trimmed.startsWith("?") ? trimmed.slice(1).trim() : undefined;
+	return trimmed[0] === "?" && trimmed[1] !== "?" ? trimmed.slice(1).trim() : undefined;
 }
 
 /** Wrap pasted text in `<attachment>` tags so the model treats it as one quoted block. */
@@ -551,6 +552,17 @@ export class InputController {
 					if (this.ctx.ui.hasOverlay() || this.ctx.ui.getFocused() instanceof HistorySearchComponent) {
 						return undefined;
 					}
+					// Vim Normal mode owns Ctrl-R as redo, in the composer and in a dialog's text box alike;
+					// history search stays on it in Insert mode. Only literal Ctrl-R is the editor's, so a
+					// remapped `app.history.search` key still opens the search from Normal mode.
+					const focused = this.ctx.ui.getFocused();
+					const editor =
+						focused === this.ctx.editor
+							? this.ctx.editor
+							: focused instanceof HookEditorComponent || focused instanceof HtmlFormDialog
+								? focused.activeEditor()
+								: undefined;
+					if (matchesKey(data, "ctrl+r") && editor?.vimEnabled && editor.vimMode === "normal") return undefined;
 					this.ctx.showHistorySearch();
 					return { consume: true };
 				}
@@ -2800,7 +2812,7 @@ export class InputController {
 			// Stop the foreground process group, not just our PID: wrappers
 			// (npx, bunx, pnpm exec) and pipeline peers must stop too for the
 			// parent shell's job-control view to stay consistent. Children
-			// launched in their own sessions are outside this process group.
+			// in their own process groups are outside this process group.
 			process.kill(0, "SIGSTOP");
 		} catch (err) {
 			clearInterval(suspendKeepalive);

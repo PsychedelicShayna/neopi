@@ -34,7 +34,7 @@ Read `model://<selector>` before choosing unfamiliar reasoning levels: resolved 
 {{/if}}{{#if structured}}`schemaMode`: default permissive warns after retries; strict fails.
 {{/if}}{{#if isolationEnabled}}{{#if applyIsolatedChanges}}`isolated`: worktree; successful changes apply to parent.
 {{else}}`isolated`: worktree; changes retained, not applied.
-{{/if}}{{/if}}Children start blank;{{#if ircEnabled}} parent IRC steers immediately;{{/if}} large payloads via `local://<path>`, NEVER inline.
+{{/if}}{{/if}}Children start blank;{{#if ircEnabled}} parent IRC steers immediately;{{/if}} pass large inputs by reference, not inline. Without write access, return the report as the task result (`agent://<id>`), not a `local://` file.
 
 # Available Agents
 {{#if spawningDisabled}}Agent spawning is currently disabled.

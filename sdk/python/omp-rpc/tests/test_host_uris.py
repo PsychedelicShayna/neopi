@@ -14,7 +14,7 @@ URI_SERVER = textwrap.dedent(
     import json
     import sys
 
-    print(json.dumps({"type": "ready"}), flush=True)
+    print(json.dumps({"type": "ready", "capabilities": []}), flush=True)
 
     pending_uri_id = 1
 

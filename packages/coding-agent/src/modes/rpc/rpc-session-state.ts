@@ -118,6 +118,8 @@ export function buildRpcSessionState(session: AgentViewSession, options: RpcSess
 		...control,
 		model: model ? serializeRpcModel(model) : undefined,
 		thinkingLevel: session.thinkingLevel,
+		configuredThinkingLevel: session.configuredThinkingLevel(),
+		thinkingLevels: session.getAvailableEffortSelectors(),
 		isStreaming: session.isStreaming,
 		isCompacting: session.isCompacting,
 		sessionFile: session.sessionFile,

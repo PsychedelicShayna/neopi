@@ -22,6 +22,7 @@ import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-me
 import type { RpcNavigateTreeResult, RpcTreeAskReanswer } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-tree";
 import type { AskToolDetails, AskItemNote, QuestionResult } from "@oh-my-pi/pi-tui/tools/ask";
 import type { FormBlock, FormField, FormSection } from "@oh-my-pi/pi-tui/html-form/parse";
+import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcAgentSessionEventFrame,
@@ -277,6 +278,8 @@ export type State = Assert<
 		todoPhaseInbound: Inbound<Wire.TodoPhase, TodoPhase>;
 		todoItemInbound: Inbound<Wire.TodoItem, TodoItem>;
 		goal: Outbound<Goal, Wire.Goal>;
+		modelPickerRow: Outbound<RpcModelPickerRow, Wire.ModelPickerRow>;
+		modelPickerRole: Outbound<RpcModelPickerRole, Wire.ModelPickerRole>;
 		goalModeState: Outbound<GoalModeState, Wire.GoalModeState>;
 		goalResult: Outbound<RpcGoalResult, Wire.GoalResult>;
 		usageLimitLowPriority: Outbound<Extract<UsageLimitState, { stage: "low_priority" }>, Wire.UsageLimitLowPriority>;

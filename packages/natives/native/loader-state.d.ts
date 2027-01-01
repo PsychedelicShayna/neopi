@@ -4,8 +4,8 @@ export interface EmbeddedAddonFile {
 	filename: string;
 	/** Decompressed addon size in bytes. */
 	size: number;
-	/** Content hash of the decompressed addon; keys the extraction path and verifies fallbacks. */
-	sha256?: string;
+	/** Build-time SHA-256 (hex) of the decompressed addon; names its extraction directory (`embedded-<hash>/`). */
+	hash: string;
 	/** Embedded zstd frame holding the addon bytes. */
 	zstdPath: string;
 }
@@ -82,9 +82,24 @@ export interface NativeLoaderContext {
 
 export function initLoaderContext(overrides?: InitLoaderContextOverrides): NativeLoaderContext;
 
+
+export interface NativeCacheHolders {
+	/** PIDs mapping (Linux) or holding open (macOS) a file under the directory. */
+	holders: number[];
+	/** False when the macOS `lsof` probe failed or warned; processes Linux refuses to show are not counted. */
+	complete: boolean;
+}
+
+/** Ask the kernel which processes hold files under `dir`; always empty and complete on Windows. */
+export function nativeCacheHolders(dir: string): NativeCacheHolders;
+
+/** Whether a cache directory may still be in use; cleanup keeps it when true. Defaults to the kernel probe. */
+export type NativeCacheInUse = (dir: string) => boolean;
+
 export interface CleanupStaleNativeVersionsInput {
 	nativesDir: string;
 	currentVersion: string;
+	inUse?: NativeCacheInUse;
 }
 
 export function cleanupStaleNativeVersions(input: CleanupStaleNativeVersionsInput): string[];
@@ -96,8 +111,34 @@ export interface ExtractEmbeddedAddonsInput {
 	targetDir: string;
 }
 
-/** Decompress every manifest addon missing or wrong-sized in `targetDir`; returns the paths written. */
+/** Decompress each manifest addon to its `embedded-<hash>/<filename>` path unless that build is already there; returns the paths written. */
 export function extractEmbeddedAddons(input: ExtractEmbeddedAddonsInput): string[];
+
+/** Where `extractEmbeddedAddons` puts `file`: `<targetDir>/embedded-<hash>/<filename>`. */
+export function embeddedAddonPath(targetDir: string, file: EmbeddedAddonFile): string;
+
+export interface PruneStaleEmbeddedAddonsInput {
+	targetDir: string;
+	/** Hashes of the running binary's addons, whose directories are kept. */
+	keepHashes: string[];
+	inUse?: NativeCacheInUse;
+}
+
+/** Best-effort removal of other builds' `embedded-<hash>` directories; returns the directories removed. */
+export function pruneStaleEmbeddedAddons(input: PruneStaleEmbeddedAddonsInput): string[];
+
+export interface ResolveRuntimeCandidatesInput {
+	candidates: string[];
+	versionedDir: string;
+	/** True when the binary embeds an addon for this platform and version. */
+	hasEmbedded: boolean;
+	/** This build's hash-path candidates, probed first. */
+	embedded: string[];
+	staged: string | null;
+}
+
+/** `loadNative`'s probe order; drops the shared `versionedDir/<filename>` paths when `hasEmbedded`. */
+export function resolveRuntimeCandidates(input: ResolveRuntimeCandidatesInput): string[];
 
 export interface SelectCpuVariantInput {
 	arch: string;
@@ -159,21 +200,13 @@ export function missingNativeClass(
 	addon?: NativeAddonStatus | null,
 ): (new (...args: unknown[]) => never) | undefined;
 
-/** Notice a workspace tree prints when its addon is from another release. */
-export function staleWorkspaceAddonNotice(addon: NativeAddonStatus): string;
-
-/**
- * Write {@link staleWorkspaceAddonNotice} once, from the main thread, and only
- * on a workspace load. The latch is per loaded copy of this module. Returns
- * whether this call wrote it.
- */
-export function reportStaleWorkspaceAddon(
-	ctx: { isWorkspaceLoad: boolean },
-	addon: NativeAddonStatus,
-	deps?: { write?: (text: string) => void; state?: { reported: boolean } },
-): boolean;
-
 /** Actionable text for {@link missingNativeExport}. */
 export function missingNativeExportMessage(symbolName: string, addon?: NativeAddonStatus | null): string;
+
+/**
+ * Open one `.node` addon with `process.dlopen` and return its exports, as
+ * `require` does; unlike Bun's `require`, it loads from a path that holds `?`.
+ */
+export function openNativeAddon(candidate: string): Record<string, unknown>;
 
 export function loadNative(): Record<string, unknown>;

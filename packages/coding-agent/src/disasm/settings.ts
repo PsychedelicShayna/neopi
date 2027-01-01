@@ -4,14 +4,14 @@ import { register } from "../config/registry";
 export const cfgDisassembler = register({
 	id: "disassembler.backend",
 	type: "enum",
-	values: ["auto", "ghidra", "ida", "none"] as const,
+	values: ["auto", "ghidra", "ida", "binja", "none"] as const,
 	default: "auto",
 	ui: {
 		tab: "tools",
 		group: "Available Tools",
 		label: "Disassembler",
 		description:
-			"Auto uses IDA Pro with idalib or Ghidra where supported. First use of Ghidra may download dependencies. A bare executable read shows metadata only.",
+			"Bare executable reads show metadata only. Analysis uses IDA Pro with idalib or Ghidra where supported. Ghidra may download dependencies on first use. Select Binary Ninja explicitly to use it.",
 		options: [
 			{
 				value: "auto",
@@ -29,6 +29,12 @@ export const cfgDisassembler = register({
 				label: "IDA Pro",
 				description: "IDA Pro via idalib; analysis disabled when no install is found",
 			},
+			{
+				value: "binja",
+				label: "Binary Ninja",
+				description:
+					"Binary Ninja via its headless Python API (needs a headless-capable licence); never chosen by Auto; analysis disabled when no install is found",
+			},
 			{ value: "none", label: "None", description: "Executable metadata only; analysis disabled" },
 		],
 	},
@@ -44,7 +50,7 @@ export const cfgDisasmMaxOpen = register({
 		group: "Disassembler",
 		label: "Max Open Databases",
 		description:
-			"Target across IDA and Ghidra in the shared daemon. Opening another database can evict the least recently used idle, unretained database. Busy or retained databases can exceed the target.",
+			"Target across backends in the shared daemon. Opening another database can evict the least recently used idle, unretained database. Busy or retained databases can exceed the target.",
 		options: [
 			{ value: "2", label: "2" },
 			{ value: "4", label: "4" },

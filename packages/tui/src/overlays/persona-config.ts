@@ -44,6 +44,7 @@ import {
 	CopyScopePicker,
 	copyScopeHint,
 	copyScopeLabel,
+	copyScopeProvenance,
 	copyScopeTargets,
 	scopeCopyName,
 } from "../components/copy-to-scope";
@@ -57,6 +58,7 @@ import { formatKeyHint } from "../app-keybindings";
 import { SETTINGS_FILE_SCOPES, type SettingsFileScope } from "./settings-defs";
 import type { SelectListNavigationState } from "../components/select-list";
 import { col, node, text } from "../native/describe";
+import { provenanceLabel } from "../native/overlay";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 
 export type PersonaConfigVariant = "persona" | "live" | "personality";
@@ -393,7 +395,8 @@ export class PersonaConfigOverlayComponent implements Component {
 			active instanceof Input ||
 			active instanceof HookEditorComponent ||
 			("filterFocused" in active && active.filterFocused === true);
-		const copyHint = this.#copySource() && !this.#scopeLocked() ? ` · ${COPY_SCOPE_KEY} ${copyScopeLabel()}` : "";
+		const copyHint =
+			this.#copySource() && !this.#scopeLocked() ? ` · ${COPY_SCOPE_KEY} ${copyScopeLabel("ansi")}` : "";
 		const scopeHint =
 			this.#scopeSection && !this.#scopeSection.view.isLocked
 				? ` · ${formatKeyHint("ctrl+s")}/${formatKeyHint("ctrl+shift+s")} ${t("tui.scope.label")}`
@@ -402,7 +405,7 @@ export class PersonaConfigOverlayComponent implements Component {
 		const footerLines = menuHintLines(
 			this.#footerNote?.text ??
 				(this.#copyPicker
-					? `${copyScopeLabel()} · ${copyScopeHint()}`
+					? `${copyScopeLabel("ansi")} · ${copyScopeHint()}`
 					: this.#author
 						? ""
 						: `${this.#footerHint}${copyHint}${scopeHint}${textFocused ? "" : t("overlaysModel.personaConfig.helpSuffix")}`),
@@ -2123,7 +2126,8 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	describe(cx: DescribeContext): NativeNode | null {
-		if (this.#copyPicker) return col([text(copyScopeLabel()), this.#copyPicker.describe(cx)]);
+		if (this.#copyPicker)
+			return col([text(provenanceLabel(copyScopeLabel(), copyScopeProvenance())), this.#copyPicker.describe(cx)]);
 		if (this.#author) return this.#author.describe();
 		if (this.#help.open) return this.#help.describe();
 		if (!this.#scopeSection) return null;

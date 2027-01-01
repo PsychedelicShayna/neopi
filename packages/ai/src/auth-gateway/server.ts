@@ -14,6 +14,7 @@
  *   GET  /v1/credentials/check             → per-credential auth probe (diagnose 401s in a multi-account pool)
  *   GET  /v1/models                        → list known models from the registry
  *   POST /v1/models/refresh                → force live discovery, optional `{ "provider" }` (gateway bearer only)
+ *   GET  /v1/pi/models                     → the same catalog as pi-native model specs (pi-native clients' rosters)
  *   POST /v1/chat/completions              → OpenAI chat-completions in/out
  *   POST /v1/messages                      → Anthropic messages in/out
  *   POST /v1/responses                     → OpenAI Responses in/out
@@ -31,6 +32,7 @@
 
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { type PiNativeModelsResponse, toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { CredentialScopeError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "../api-registry";
@@ -1004,14 +1006,21 @@ async function handleCredentialsCheck(opts: AuthGatewayRouteOptions, signal: Abo
 	return json(200, { generatedAt: Date.now(), credentials });
 }
 
-/** OpenAI-compatible list with versioned NeoPi extensions for native discovery. */
-function handleModelsList(opts: AuthGatewayRouteOptions): Response {
+/** Every served model once, keyed by `provider/id`; the first listing of a key wins. */
+function* uniqueListedModels(opts: AuthGatewayRouteOptions): Generator<Model<Api>> {
 	const seen = new Set<string>();
-	const data: AuthGatewayCatalogRow[] = [];
 	for (const model of opts.listModels?.() ?? []) {
 		const id = `${model.provider}/${model.id}`;
 		if (seen.has(id)) continue;
 		seen.add(id);
+		yield model;
+	}
+}
+
+/** OpenAI-compatible list with versioned NeoPi extensions for native discovery. */
+function handleModelsList(opts: AuthGatewayRouteOptions): Response {
+	const data: AuthGatewayCatalogRow[] = [];
+	for (const model of uniqueListedModels(opts)) {
 		data.push(authGatewayCatalogRow(model));
 	}
 	return json(
@@ -1136,6 +1145,12 @@ async function handleNeoProxyAccounts(opts: AuthGatewayRouteOptions, signal: Abo
 	return json(200, { object: "list", data: data.filter(row => active.has(row.id)) }, { "Cache-Control": "no-store" });
 }
 
+/** `GET /v1/pi/models`: the `/v1/models` catalog as specs, from which pi-native clients build their rosters. */
+function handlePiNativeModelsList(opts: AuthGatewayRouteOptions): Response {
+	const body: PiNativeModelsResponse = { models: Array.from(uniqueListedModels(opts), toPiNativeModelSpec) };
+	return json(200, body, { "Cache-Control": "no-store" });
+}
+
 /** `GET /v1/videos/:id` (poll) and `GET /v1/videos/:id/content` (download); group 1 = id, group 2 = `/content`. */
 const VIDEO_JOB_PATH = /^\/v1\/videos\/([^/]+)(\/content)?$/;
 
@@ -1159,6 +1174,7 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/me": true,
 	"/v1/models/refresh": true,
 	"/v1/neoproxy/accounts": true,
+	"/v1/pi/models": true,
 };
 
 /** Only static routes reach logs verbatim; dynamic or unknown paths may carry caller-supplied secrets. */
@@ -1541,6 +1557,9 @@ export function createAuthGatewayRouter(
 					return json(403, { error: GATEWAY_REFRESH_ROUTE });
 				}
 				return await handleModelsRefresh(opts, req, shutdownSignal);
+			}
+			if (req.method === "GET" && pathname === "/v1/pi/models") {
+				return handlePiNativeModelsList(opts);
 			}
 
 			// Route-table miss: no format module to defer to, so we emit a

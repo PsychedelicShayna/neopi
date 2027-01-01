@@ -18,7 +18,7 @@ import { disposeAllVmContexts } from "./eval/js/context-manager";
 import { disposeAllKernelSessions } from "./eval/py/executor";
 import { shutdownAll as shutdownAllLspClients } from "./lsp/client";
 import type { MCPManager } from "./mcp/manager";
-import { killDetachedStdioProcessGroups } from "./mcp/transports/stdio";
+import { localMcpChildren } from "./mcp/host/local-children";
 import type { AgentSession } from "./session/agent-session";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./session/agent-session-types";
 import { watchParentProcess } from "./utils/parent-watchdog";
@@ -116,7 +116,7 @@ async function tearDownAfterParentExit(parentPid: number, exitCode: number, tear
 	const hardExit = (): never => {
 		// Groups whose cooperative SIGTERM grace outlived the budget, and servers
 		// still mid-connect, would survive the exit as orphans otherwise.
-		killDetachedStdioProcessGroups();
+		localMcpChildren.killRemaining();
 		return postmortem.exitProcess(exitCode);
 	};
 	const deadline = setTimeout(hardExit, teardownMs);

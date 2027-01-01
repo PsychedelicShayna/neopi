@@ -92,6 +92,8 @@ function makeHarness() {
 		},
 		addAutocompleteProvider,
 		syncComposerShape: vi.fn(),
+		configureDialogEditor: vi.fn(),
+		settings: Settings.isolated(),
 		statusLine: { setAwaitingAnswer: vi.fn() },
 		keybindings: KeybindingsManager.inMemory(),
 		syncExtensionLinks: vi.fn(),

@@ -11,13 +11,14 @@
  * counter) and memoises each card's node by its face, so an unchanged card is
  * the same node reference and the reconciler skips it.
  */
-import type { TspProps, TspTrayMain, TspTrayStatus } from "@oh-my-pi/pi-wire";
+import { type TspProps, type TspTrayMain, type TspTrayStatus, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { Component } from "@oh-my-pi/pi-tui";
 import { compact, keyed, keyNames, node, span, stableKey } from "@oh-my-pi/pi-tui/native/describe";
 import { sameItems, sameProps } from "@oh-my-pi/pi-tui/native/memo";
 import type { NativeChild, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import {
 	formatCost,
+	liveModelChip,
 	modelChip,
 	type ShortModelSlugs,
 	shortModelSlugsFor,
@@ -40,6 +41,7 @@ import {
 	jobWidgetGlance,
 	jobWidgetGlanceSpans,
 } from "@oh-my-pi/pi-tui/tools/job-widget";
+import { jobDisplayLabel } from "@oh-my-pi/pi-tui/tools/job-label";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { formatCount, formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
@@ -87,6 +89,8 @@ export interface TrayAgentItem extends TrayCardFace {
 	readonly item: "agent";
 	/** Epoch ms of its latest tool call start, or of the moment it settled. */
 	readonly acted: number;
+	/** Running, but inside a call that only waits on its own agents or jobs ({@link WAITING_TOOLS}). */
+	readonly waiting: boolean;
 	readonly unread: number;
 	/** The call's tool name; empty when the line is plain text. */
 	readonly tool: string;
@@ -124,7 +128,7 @@ export interface TrayDoneEntry {
 	readonly id: string;
 	readonly name: string;
 	readonly status: "done" | "failed" | "stopped";
-	/** `4m 12s · 38 tools · $0.12`, of what is known; empty when nothing is. */
+	/** `opus-4.5 · high · 4m 12s · 38 tools · $0.12`: the model it ran on, then its run, of what is known; empty when nothing is. */
 	readonly meta: string;
 	/** Its last output or result line; empty when nothing has one. */
 	readonly line: string;
@@ -357,12 +361,15 @@ function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLik
 
 /** A call's detail as the ANSI live preview words it: its own intent, else its arguments, paths shortened. */
 function callDetail(intent: string | undefined, args: string | undefined, argsKey: string | undefined): string {
-	if (intent) return previewLine(shortenEmbeddedPaths(replaceTabs(intent)), TRUNCATE_LENGTHS.CONTENT);
+	if (intent) return previewLine(shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))), TRUNCATE_LENGTHS.CONTENT);
 	if (args) return previewLine(shortenToolArgumentPaths(replaceTabs(args), argsKey), TRUNCATE_LENGTHS.CONTENT);
 	return "";
 }
 
-/** What a running agent is doing: its current call, else its last one, else a word. */
+/**
+ * What a running agent is doing: the call it runs, else what its model is producing (a call it is
+ * writing, the newest line of its prose, its reasoning), else its last call, else a word.
+ */
 function runningDoing(
 	progress: AgentProgress | undefined,
 	activity: string | undefined,
@@ -373,6 +380,18 @@ function runningDoing(
 			tool: line(current, TRUNCATE_LENGTHS.SHORT),
 			text: callDetail(progress.currentToolIntent, progress.currentToolArgs, progress.currentToolArgsKey),
 		};
+	}
+	const streaming = progress?.streaming;
+	if (streaming?.kind === "call") {
+		return {
+			tool: line(streaming.tool, TRUNCATE_LENGTHS.SHORT),
+			text: callDetail(streaming.intent, streaming.args, streaming.argsKey),
+		};
+	}
+	if (streaming?.kind === "thinking") return { tool: "", text: "Thinking" };
+	if (streaming?.kind === "text") {
+		const said = plainLine(progress?.recentOutput ?? []);
+		if (said) return { tool: "", text: said };
 	}
 	const recent = progress?.recentTools[0];
 	if (recent)
@@ -407,6 +426,21 @@ function agentDoing(
 	}
 }
 
+/**
+ * `sonnet-5.5 · low`: what a queued or running agent with a live session runs on now, as its
+ * composer names it (a `/switch` shows at once), else the model that produced its work. Settled
+ * cards name {@link servedModel}.
+ */
+function agentModel(
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+	short: ShortModelSlugs,
+): string {
+	const live = ref?.session && liveModelChip(ref.session, short);
+	if (live) return line(live.level ? `${live.text} · ${live.level}` : live.text, TRUNCATE_LENGTHS.TITLE);
+	return servedModel(session, ref, short);
+}
+
 /** The registry record a model badge resolves from; an agent only the observer knows gets a stand-in. */
 function modelRecord(
 	session: ObservableSession | undefined,
@@ -428,7 +462,7 @@ function modelRecord(
 }
 
 /** `sonnet-5.5 · low`: the model that produced the agent's work and its thinking level. */
-function agentModel(
+function servedModel(
 	session: ObservableSession | undefined,
 	ref: AgentRecordLike | undefined,
 	short: ShortModelSlugs,
@@ -436,9 +470,9 @@ function agentModel(
 	const record = modelRecord(session, ref);
 	const chip = record && modelChip(record, session, short);
 	if (!chip) return "";
-	const configured = session?.progress?.resolvedThinkingLevel;
-	const level =
-		chip.level ?? (configured && configured !== "off" && configured !== "inherit" ? configured : undefined);
+	// The level it ran at, not the one its session holds now (the chip's fallback for a selector without one).
+	const served = session?.progress?.resolvedThinkingLevel;
+	const level = served ? (served !== "off" && served !== "inherit" ? served : undefined) : chip.level;
 	return line(level ? `${chip.text} · ${level}` : chip.text, TRUNCATE_LENGTHS.TITLE);
 }
 
@@ -550,10 +584,13 @@ function agentItem(
 	const type = agentType(id, session, ref, name);
 	const doing = agentDoing(status, session, ref, job);
 	const tools = session?.progress?.toolCount;
+	// A revived agent's observer snapshot is its previous run's: only a live session says what it is in now.
+	const current = session?.status === "active" ? session.progress?.currentTool : undefined;
+	const waiting = status === "running" && current !== undefined && WAITING_TOOLS[current] === true;
 	const aria = [
 		name,
 		type,
-		status,
+		waiting ? "waiting" : status,
 		`${doing.tool ? `${doing.tool} · ` : ""}${doing.text}`,
 		tools !== undefined ? formatCount("tool", tools) : "",
 	];
@@ -565,11 +602,12 @@ function agentItem(
 		status,
 		aria: aria.filter(Boolean).join(", "),
 		acted: remembered.acted,
+		waiting,
 		unread: input.unread(id),
 		tool: doing.tool,
 		text: doing.text,
 		type,
-		model: agentModel(session, ref, short),
+		model: isLive(status) ? agentModel(session, ref, short) : servedModel(session, ref, short),
 		tools,
 		stats: agentStats(session?.progress),
 		start: remembered.start,
@@ -655,11 +693,12 @@ function finishedAgentItem(
 		status,
 		aria: aria.filter(Boolean).join(", "),
 		acted,
+		waiting: false,
 		unread: input.unread(id),
 		tool: "",
 		text,
 		type,
-		model: agentModel(session, ref, short),
+		model: servedModel(session, ref, short),
 		tools,
 		stats,
 		start: acted - (duration ?? 0),
@@ -698,7 +737,7 @@ function jobItem(input: TrayInput, memory: TrayMemory, job: AsyncJob): TrayJobIt
 		if (memory.dismissed.has(key) || job.status === "cancelled" || input.consumed(job.id)) return undefined;
 	}
 	const status = jobStatus(job);
-	const name = line(job.intent ?? job.label, TRUNCATE_LENGTHS.TITLE);
+	const name = line(jobDisplayLabel(job), TRUNCATE_LENGTHS.TITLE);
 	const view = job.status === "running" ? input.widget(job) : undefined;
 	const output = jobOutput(job, TRAY_PEEK_OUT_LINES_BARE);
 	const command = job.process ? line(job.process.command, TRUNCATE_LENGTHS.LINE) : "";
@@ -728,6 +767,7 @@ function doneEntry(
 	memory: TrayMemory,
 	ref: AgentRecordLike,
 	session: ObservableSession | undefined,
+	short: ShortModelSlugs,
 ): TrayDoneEntry {
 	const status = finishedStatus(memory, ref.id, session, ref, input.agentJob(ref.id));
 	const progress = session?.progress;
@@ -736,6 +776,7 @@ function doneEntry(
 	const tools = progress?.toolCount || metrics?.tools || 0;
 	const cost = progress?.cost || metrics?.cost || 0;
 	const meta = [
+		servedModel(session, ref, short),
 		duration > 0 ? formatDuration(duration) : "",
 		tools > 0 ? formatCount("tool", tools) : "",
 		cost > 0 ? formatCost(cost) : "",
@@ -777,6 +818,7 @@ function doneItem(
 	done: readonly AgentRecordLike[],
 	sessions: ReadonlyMap<string, ObservableSession>,
 	more: boolean,
+	short: ShortModelSlugs,
 ): TrayDoneItem | undefined {
 	if (done.length === 0) {
 		memory.doneEntries = undefined;
@@ -785,7 +827,7 @@ function doneItem(
 	const newest = done.toReversed();
 	const entries = newest
 		.slice(0, TRAY_DONE_LIST_LIMIT)
-		.map(ref => doneEntry(input, memory, ref, sessions.get(ref.id)));
+		.map(ref => doneEntry(input, memory, ref, sessions.get(ref.id), short));
 	const key = JSON.stringify(entries);
 	if (memory.doneEntries?.key !== key) memory.doneEntries = { key, entries };
 	const names = newest.map(ref => agentTitle(ref.id));
@@ -874,7 +916,7 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	const quiet = ![...agents, ...jobs].some(item => isLive(item.status) || item.status === "failed");
 	if (!input.showAgents) return { items: jobs, quiet };
 	if (!quiet) {
-		const done = doneItem(input, memory, finishedRefs(input, memory, carded), sessions, false);
+		const done = doneItem(input, memory, finishedRefs(input, memory, carded), sessions, false, short);
 		return { items: [...agents, ...jobs, ...(done ? [done] : [])], quiet };
 	}
 	// Quiet: every finished agent, carded or not, in its place; the newest get cards of their own,
@@ -892,7 +934,7 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 			cards.push(finishedAgentItem(input, memory, agent.id, sessions.get(agent.id), agent.ref, short));
 		} else if (agent.ref) rest.push(agent.ref);
 	}
-	const done = doneItem(input, memory, rest, sessions, true);
+	const done = doneItem(input, memory, rest, sessions, true, short);
 	return { items: [...cards, ...jobs, ...(done ? [done] : [])], quiet };
 }
 
@@ -911,13 +953,14 @@ function isLive(status: TspTrayStatus): boolean {
 	return status === "queued" || status === "running";
 }
 
-function describeDot(status: TspTrayStatus): NativeNode {
+/** A card's status dot: it pulses while the item works, and holds still while an agent only waits. */
+function describeDot(status: TspTrayStatus, waiting = false): NativeNode {
 	const tone = toneOf(status);
 	return node(
 		"text",
 		{
 			role: "omp.tray.dot",
-			spans: [span("●", tone, status === "running" ? { fx: "pulse" } : undefined)],
+			spans: [span("●", tone, status === "running" && !waiting ? { fx: "pulse" } : undefined)],
 			wrap: "none",
 		},
 		undefined,
@@ -955,6 +998,7 @@ function cardProps(item: TrayItem): TspProps<"col"> {
 		status: item.status,
 		tone: toneOf(item.status),
 		...(item.item === "agent" ? { acted: item.acted } : {}),
+		...(item.item === "agent" && item.waiting ? { waiting: true } : {}),
 		...(item.look ? {} : { look: false }),
 		aria: item.aria,
 	};
@@ -966,7 +1010,7 @@ export function describeTrayAgentCard(item: TrayAgentItem, now: number): NativeN
 		"row",
 		{ role: "omp.tray.head", gap: "xs", align: "center" },
 		compact([
-			describeDot(item.status),
+			describeDot(item.status, item.waiting),
 			describeName(item.name),
 			item.unread > 0 &&
 				node("badge", { role: "omp.tray.unread", text: String(item.unread), tone: "warning" }, undefined, "unread"),
@@ -1133,8 +1177,11 @@ export function trayAgentDetail(session: ObservableSession | undefined, now: num
 		(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "").split("\n"),
 	);
 	if (!progress) return { task, tail: [] };
-	const current = session?.status === "active" ? progress.currentTool : undefined;
-	const past = progress.recentTools.slice(0, current ? TRAY_TAIL_LIMIT - 1 : TRAY_TAIL_LIMIT).reverse();
+	const active = session?.status === "active";
+	const current = active ? progress.currentTool : undefined;
+	// No call runs: the call the model is writing is the one it is inside.
+	const writing = active && !current && progress.streaming?.kind === "call" ? progress.streaming : undefined;
+	const past = progress.recentTools.slice(0, current || writing ? TRAY_TAIL_LIMIT - 1 : TRAY_TAIL_LIMIT).reverse();
 	const tail: TrayEvent[] = past.map(call => ({
 		tool: line(call.tool, TRUNCATE_LENGTHS.SHORT),
 		text: callDetail(call.intent, call.args, call.argsKey),
@@ -1148,6 +1195,14 @@ export function trayAgentDetail(session: ObservableSession | undefined, now: num
 			text: callDetail(progress.currentToolIntent, progress.currentToolArgs, progress.currentToolArgsKey),
 			state: "run",
 			age: age > TRAY_CALL_ELAPSED_MIN_MS ? age : undefined,
+		});
+	}
+	if (writing) {
+		tail.push({
+			tool: line(writing.tool, TRUNCATE_LENGTHS.SHORT),
+			text: callDetail(writing.intent, writing.args, writing.argsKey),
+			state: "run",
+			age: undefined,
 		});
 	}
 	return { task, tail };

@@ -260,6 +260,12 @@ class "anthropic" {
 			thinking-prefix-binding #true
 			supports-forced-tool-choice #false
 		}
+		// Opus 5.6 cannot turn thinking off: `disabled` and `between_tools` are
+		// both a 400, and an omitted `thinking` is adaptive.
+		// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+		revision ">=5.6 <6" {
+			thinking-requires-effort #true
+		}
 	}
 	// Sonnet 5.5 rejects forced tool selection like Opus 5.5 (400 `tool_choice:
 	// type "tool" and "any" are not supported for this model`); upper-bounded
@@ -268,12 +274,18 @@ class "anthropic" {
 	family "sonnet" {
 		revision ">=5.5 <6" {
 			supports-forced-tool-choice #false
-			// `thinking: {type: "disabled"}` is a 400; `between_tools` is the
-			// lowest thinking setting.
-			// https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide#turn-off-up-front-thinking
-			supports-between-tools-thinking #true
 			// Signed thinking is bound to the exact preceding conversation.
 			thinking-prefix-binding #true
+		}
+		revision "=5.5" {
+			// `thinking: {type: "disabled"}` is a 400; `between_tools` is the
+			// lowest thinking setting. 5.6 accepts only adaptive thinking.
+			// https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide#turn-off-up-front-thinking
+			supports-between-tools-thinking #true
+		}
+		// Sonnet 5.6 cannot turn thinking off, like Opus 5.6.
+		revision ">=5.6 <6" {
+			thinking-requires-effort #true
 		}
 	}
 	// Haiku 5.5 binds signed thinking to the exact preceding conversation like
@@ -289,14 +301,12 @@ class "anthropic" {
 		family "fable" {
 			revision ">=5" {
 				supports-mid-conversation-system #true
-				supports-mid-conversation-tool-changes #true
 				supports-turn-scoped-system #true
 			}
 		}
 		family "mythos" {
 			revision ">=5" {
 				supports-mid-conversation-system #true
-				supports-mid-conversation-tool-changes #true
 				supports-turn-scoped-system #true
 			}
 		}
@@ -308,43 +318,49 @@ class "anthropic" {
 		family "sonnet" {
 			revision ">=5.5" {
 				supports-mid-conversation-system #true
-				supports-mid-conversation-tool-changes #true
 				supports-turn-scoped-system #true
 			}
 		}
 		family "haiku" {
 			revision ">=5.5 <6" {
 				supports-mid-conversation-system #true
-				supports-mid-conversation-tool-changes #true
 				supports-turn-scoped-system #true
 			}
 		}
 		family "opus" {
 			revision ">=4.8" {
 				supports-mid-conversation-system #true
-				supports-mid-conversation-tool-changes #true
 				supports-turn-scoped-system #true
 			}
 		}
 	}
 	// Vertex rejects `thinking.block_binding` on Sonnet 5.5 with 400
-	// `thinking.adaptive.block_binding: Extra inputs are not permitted`, and
+	// `thinking.adaptive.block_binding: Extra inputs are not permitted`,
 	// per-message `output_config` with 400 `messages.N.output_config: Extra
 	// inputs are not permitted` (it takes no `output_config.effort` at all; see
-	// `supports-output-effort` in providers/google-vertex.kdl).
+	// `supports-output-effort` in providers/google-vertex.kdl), and
+	// `tool_removal`/`tool_addition` blocks with 400 `Input tag 'tool_removal'
+	// ... does not match any of the expected tags` (it accepts `mid_conv_system`).
 	on "anthropic" "cloudflare-ai-gateway" {
 		family "fable" {
+			revision ">=5" {
+				supports-mid-conversation-tool-changes #true
+			}
 			revision ">=5.1" {
 				supports-per-message-effort #true
 			}
 		}
 		family "mythos" {
+			revision ">=5" {
+				supports-mid-conversation-tool-changes #true
+			}
 			revision ">=5.1" {
 				supports-per-message-effort #true
 			}
 		}
 		family "sonnet" {
 			revision ">=5.5" {
+				supports-mid-conversation-tool-changes #true
 				supports-thinking-binding-controls #true
 				supports-per-message-effort #true
 			}
@@ -352,11 +368,15 @@ class "anthropic" {
 		// Haiku 5.5 mirrors Sonnet 5.5; Vertex stays off until verified.
 		family "haiku" {
 			revision ">=5.5 <6" {
+				supports-mid-conversation-tool-changes #true
 				supports-thinking-binding-controls #true
 				supports-per-message-effort #true
 			}
 		}
 		family "opus" {
+			revision ">=4.8" {
+				supports-mid-conversation-tool-changes #true
+			}
 			revision ">=5" {
 				supports-per-message-effort #true
 			}
@@ -457,6 +477,23 @@ class "anthropic" {
 			thinking-mode "anthropic-adaptive"
 		}
 	}
+	// The 5.6 Messages API defaults to medium and rejects explicit thinking-off tags.
+	on-api "anthropic-messages" {
+		family "opus" {
+			revision "=5.6" {
+				thinking-mode "anthropic-adaptive"
+				thinking-efforts "low" "medium" "high" "xhigh" "max"
+				thinking-default-level "medium"
+			}
+		}
+		family "sonnet" {
+			revision "=5.6" {
+				thinking-mode "anthropic-adaptive"
+				thinking-efforts "low" "medium" "high" "xhigh" "max"
+				thinking-default-level "medium"
+			}
+		}
+	}
 	// Reviewed catalog-metadata corrections (stale upstream pricing/limits).
 	on "anthropic" {
 		family "opus" {
@@ -467,12 +504,40 @@ class "anthropic" {
 					cache-write 6.25
 				}
 			}
+			revision "=5.6" {
+				thinking-upgrade-neutral #true
+				input-modalities "text" "image"
+				cost-patch {
+					input 4.0
+					output 20.0
+					cache-read 0.2
+					cache-write 5.0
+				}
+				limits-patch {
+					context-window 1000000
+					max-tokens 128000
+				}
+			}
 		}
-		// Anthropic's /v1/models omits token limits and pricing for the
-		// Fable/Mythos generation; pin the model-card values. It omits
-		// reasoning and vision too, so a row models.dev has not catalogued yet
-		// (Fable 5.2 at launch) would materialize text-only and non-reasoning;
-		// every Fable/Mythos model thinks adaptively and reads images.
+		family "sonnet" {
+			revision "=5.6" {
+				thinking-upgrade-neutral #true
+				input-modalities "text" "image"
+				cost-patch {
+					input 2.0
+					output 10.0
+					cache-read 0.1
+					cache-write 2.5
+				}
+				limits-patch {
+					context-window 1000000
+					max-tokens 128000
+				}
+			}
+		}
+		// Anthropic's /v1/models omits pricing for the Fable/Mythos generation;
+		// pin the model-card values, limits included. Every Fable/Mythos model
+		// thinks adaptively and reads images.
 		family "fable" {
 			thinking-upgrade-neutral #true
 			input-modalities "text" "image"
@@ -515,10 +580,9 @@ class "anthropic" {
 				max-tokens 128000
 			}
 		}
-		// /v1/models reports neither reasoning, vision, pricing nor limits for
-		// Haiku 5.5, so a discovered row would materialize as a text-only,
-		// unpriced, non-reasoning model; pin the model card. Prompts over 100K
-		// input tokens bill the whole request at the long-context rates.
+		// /v1/models reports no pricing for Haiku 5.5, so a discovered row would
+		// materialize unpriced; pin the model card. Prompts over 100K input
+		// tokens bill the whole request at the long-context rates.
 		// https://platform.claude.com/docs/en/models/haiku-5-5/overview
 		family "haiku" {
 			revision ">=5.5 <6" {
@@ -797,7 +861,7 @@ class "anthropic" {
 	}
 
 	// Cloud Code Assist exposes Claude through Google's wire envelope.
-	on "google-antigravity" "google-gemini-cli" {
+	on "google-antigravity" {
 		supports-function-part-id #true
 		cca-legacy-parameters-schema #true
 	}

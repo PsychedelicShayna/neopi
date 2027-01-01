@@ -13,7 +13,7 @@ import { personaFeature } from "../src/neopi/persona";
 import { saveCustomPersonality } from "../src/neopi/personality-settings";
 import { createAgentFieldGenerator, type AgentFieldGenerator } from "../src/task/agent-generation";
 import { BUILTIN_TOOLS, type Tool, type ToolSession } from "../src/tools";
-import { toolSummary } from "../src/tools/xdev";
+import { toolSummary } from "../src/tools/tool-commands";
 import { READ_ONLY_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/task/read-only-policy";
 import {
 	agentDefinitionFieldSchema as fieldSchema,

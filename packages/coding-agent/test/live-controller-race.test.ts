@@ -1329,6 +1329,40 @@ describe("transcript-aware live handoff", () => {
 		}
 	});
 
+	it("delivers a long request exactly once across transcript overflow, a backchannel and a failed handoff", async () => {
+		const h = makeHarness({ holdDelivery: true });
+		const parts = Array.from(
+			{ length: 30 },
+			(_, i) => `Minute ${i + 1}: ${"retain this detail. ".repeat(36)}end ${i + 1}.`,
+		);
+		await h.controller.start();
+		try {
+			for (const [index, transcript] of parts.entries()) {
+				h.fireLive({ type: "turn.done", turn: { role: "user", transcript } });
+				if (index === 28) h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Mm-hmm." } });
+				await settle();
+				for (const delivery of h.deliveries) {
+					if (!delivery.accepted && delivery.options?.triggerTurn === false) delivery.accept();
+				}
+			}
+			await settle();
+			expect(h.prompts).toEqual([]);
+			h.fireLive(delegation("long-rejected", ""));
+			await settle();
+			const rejected = h.deliveries.at(-1)!;
+			expect(rejected.options?.triggerTurn).not.toBe(false);
+			rejected.failBeforeAcceptance();
+			await settle();
+			h.fireLive(delegation("long-retry", ""));
+			await settle();
+			h.deliveries.at(-1)!.accept();
+			await settle();
+			expect(h.prompts).toEqual([parts.join("\n\n")]);
+		} finally {
+			await h.controller.stop();
+		}
+	});
+
 	it("keeps the same transcript delta available when a handoff fails before acceptance", async () => {
 		const h = makeHarness({ holdDelivery: true });
 		await h.controller.start();

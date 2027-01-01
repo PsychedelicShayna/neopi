@@ -37,12 +37,13 @@ import type { AgentSource } from "../tools/task";
 import { shortenPath } from "../render/render-utils";
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import { theme } from "../theme";
+import { provenanceSuffix } from "../theme/provenance";
 import { matchesSelectCancel } from "../keybinding-matchers";
 import { getKeybindings } from "../keybindings";
 import { formatKeyHint } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
-import { COPY_SCOPE_KEY, copyScopeLabel } from "../components/copy-to-scope";
+import { COPY_SCOPE_KEY, copyScopeLabel, copyScopeProvenance } from "../components/copy-to-scope";
 import {
 	buildBrowserItems,
 	ModelBrowser,
@@ -1535,7 +1536,10 @@ export class AgentsHubComponent implements Component, ScopeView {
 		}
 		return this.#footerHints()
 			.filter(hint => hint !== undefined)
-			.map(hint => (hint.keys.length ? `${hint.keys.map(formatKeyHint).join("/")} ${hint.label}` : hint.label))
+			.map(hint => {
+				const label = hint.label + provenanceSuffix(hint.provenance);
+				return hint.keys.length ? `${hint.keys.map(formatKeyHint).join("/")} ${label}` : label;
+			})
 			.join(" · ");
 	}
 
@@ -1987,7 +1991,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 					? [{ id: "clear-ban", label: t("overlays.agents_hub.clear_ban"), keys: ["b"] }]
 					: []),
 				...(agent && !locked && !this.#search.focused
-					? [{ id: "copy", label: copyScopeLabel(), keys: [COPY_SCOPE_KEY] }]
+					? [{ id: "copy", label: copyScopeLabel("plain"), keys: [COPY_SCOPE_KEY] }]
 					: []),
 				{ id: "configure", label: t("overlays.agents_hub.overrides"), keys: ["o"], disabled: locked ?? noAgent },
 				{
@@ -2450,7 +2454,9 @@ export class AgentsHubComponent implements Component, ScopeView {
 					? { keys: [], label: t("overlays.agents_hub.bundled_file_hint") }
 					: undefined;
 		const copy: NativeHint | undefined =
-			agent && !locked ? { keys: [COPY_SCOPE_KEY], label: copyScopeLabel() } : undefined;
+			agent && !locked
+				? { keys: [COPY_SCOPE_KEY], label: copyScopeLabel(), provenance: copyScopeProvenance() }
+				: undefined;
 		if (this.#definitionFocused) {
 			return [
 				copy,

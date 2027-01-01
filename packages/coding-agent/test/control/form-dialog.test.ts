@@ -140,8 +140,13 @@ test.each([
 	const askContainer = new Container();
 	editorContainer.addChild(editor);
 	let focused: Component = editor;
+	const requestRender = vi.fn();
 	const ui = new ExtensionUiController({
 		session,
+		settings: session.settings,
+		configureDialogEditor: (input: CustomEditor) => {
+			input.requestRender = requestRender;
+		},
 		sessionManager: manager,
 		editor,
 		editorContainer,
@@ -151,7 +156,7 @@ test.each([
 			setFocus: (component: Component) => {
 				focused = component;
 			},
-			requestRender: () => {},
+			requestRender,
 		},
 		setToolUIContext: () => {},
 		syncComposerShape: () => {},

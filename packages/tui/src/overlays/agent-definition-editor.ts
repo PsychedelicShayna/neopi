@@ -29,6 +29,7 @@ import {
 	CopyScopePicker,
 	copyScopeHint,
 	copyScopeLabel,
+	copyScopeProvenance,
 	copyScopeTargets,
 } from "../components/copy-to-scope";
 import { MenuKeyReader } from "../components/menu-navigation";
@@ -723,6 +724,7 @@ export class AgentDefinitionEditor implements Component {
 						{
 							value: "copy",
 							label: copyScopeLabel(),
+							provenance: copyScopeProvenance(),
 							description: dirty ? t("overlays.agent_definition_editor.save_or_discard") : COPY_SCOPE_KEY,
 							disabled: dirty,
 						},
@@ -2421,7 +2423,7 @@ export class AgentDefinitionEditor implements Component {
 			},
 			requestRender: () => this.#render(),
 		});
-		this.#setScreen("choice", picker, copyScopeHint(), { sheet: { title: copyScopeLabel(), noun: "scopes" } });
+		this.#setScreen("choice", picker, copyScopeHint(), { sheet: { title: copyScopeLabel("plain"), noun: "scopes" } });
 	}
 
 	#showClone(): void {
@@ -2707,7 +2709,7 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	#frameTitle(): string {
-		if (this.#active instanceof CopyScopePicker) return copyScopeLabel();
+		if (this.#active instanceof CopyScopePicker) return copyScopeLabel("ansi");
 		const state = this.#busy
 			? t("overlays.agent_definition_editor.working_state")
 			: this.dirty
@@ -2954,7 +2956,7 @@ export class AgentDefinitionEditor implements Component {
 								primary: true,
 							}),
 							...(this.#deps.copy && !this.dirty
-								? [pickerAction("copy", copyScopeLabel(), COPY_SCOPE_KEY)]
+								? [pickerAction("copy", copyScopeLabel("plain"), COPY_SCOPE_KEY)]
 								: []),
 							...(this.#deps.author
 								? [

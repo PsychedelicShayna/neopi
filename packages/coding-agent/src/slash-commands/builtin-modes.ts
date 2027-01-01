@@ -51,7 +51,7 @@ import type {
 } from "./types";
 
 import {
-	cfgComputerBackgroundFallback,
+	cfgComputerTakeover,
 	cfgComputerDisplay,
 	cfgComputerEnabled,
 	cfgComputerMaxHeight,
@@ -376,7 +376,7 @@ function formatComputerUseStatus(session: AgentSession): string {
 		display: cfgComputerDisplay.get(session.settings),
 		maxWidth: cfgComputerMaxWidth.get(session.settings),
 		maxHeight: cfgComputerMaxHeight.get(session.settings),
-		backgroundFallback: cfgComputerBackgroundFallback.get(session.settings),
+		takeover: cfgComputerTakeover.get(session.settings),
 	};
 	return [
 		t("commands.modes.computerState", {
@@ -387,7 +387,7 @@ function formatComputerUseStatus(session: AgentSession): string {
 			display: configured.display,
 			maxWidth: configured.maxWidth,
 			maxHeight: configured.maxHeight,
-			backgroundFallback: String(configured.backgroundFallback),
+			takeover: String(configured.takeover),
 		}),
 	].join(" · ");
 }

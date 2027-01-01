@@ -99,7 +99,7 @@ export async function embeddedAddonFiles({
 	// are not byte-identical to what it embeds.
 	const files = available.map(
 		({ variant, filename, bytes }, index) =>
-			`{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, sha256: ${JSON.stringify(
+			`{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, hash: ${JSON.stringify(
 				new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
 			)}, zstdPath: zstdPath${index} }`,
 	);

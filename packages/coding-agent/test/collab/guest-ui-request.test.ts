@@ -260,6 +260,7 @@ async function makeHarness(opts?: { readOnly?: boolean; rejectWith?: unknown }):
 		},
 		closeLinkBrowser: () => {},
 		closeTranscriptCopyMode: () => {},
+		configureDialogEditor: () => {},
 		rerenderInLinkBrowser: () => {},
 		rebuildTranscriptScrollback: () => {},
 		showHookSelector: (
@@ -827,6 +828,7 @@ function makeAskHostContext(): InteractiveModeContext {
 		editor: { getText: () => "", setText: () => {} },
 		closeLinkBrowser: () => {},
 		closeTranscriptCopyMode: () => {},
+		configureDialogEditor: () => {},
 		ui: {
 			requestRender: () => {},
 			setFocus: () => {},

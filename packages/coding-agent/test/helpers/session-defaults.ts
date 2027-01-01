@@ -8,7 +8,7 @@ export function createSessionDefaults(emit?: (event: AgentSessionEvent) => void)
 			return fn();
 		},
 		setActiveToolsByName: async (_toolNames: string[]) => {},
-		getMountedXdevToolNames: () => [],
+		getMountedToolCommandNames: () => [],
 		waitForIdle: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,

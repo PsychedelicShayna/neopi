@@ -14,7 +14,7 @@
  * `thinking` overrides (same vocabulary as the cascade, validated against the
  * row's API); catalog axes are rejected because they stay rule-owned.
  */
-import { API_COMPAT_RECORDS } from "../../src/compat/axes";
+import { API_COMPAT_RECORDS, type RuleAxes } from "../../src/compat/axes";
 import type {
 	CompiledProvider,
 	CompiledProviderDiscovery,
@@ -33,7 +33,7 @@ import {
 	type SpeechUnitCost,
 	type TokenCost,
 } from "../../src/types";
-import { axisFor, collectAxis, type RuleAxes } from "./compile-axes";
+import { axisFor, collectAxis } from "./compile-axes";
 import {
 	CompatCompileError,
 	type KdlNodeView,

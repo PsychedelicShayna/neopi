@@ -8,7 +8,7 @@
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
-import { APP_NAME, getAgentDbPath, getProjectDir } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { NEOPROXY_PROVIDER_ID } from "../config/model-discovery";
@@ -16,7 +16,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { registerNativeProxyLogin, registerNeoProxyLogin } from "../neopi/neoproxy-connect";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
-import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
+import { credentialStoreLabel } from "../session/auth-broker-config";
 import { createLoginReadline, formatLoginIdentity, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 
 /**
@@ -62,10 +62,8 @@ export async function runLoginCommand(provider: string | undefined, options: { u
 			? t("cli.commands.login.logged_in_as", { provider: info.name, identity: who })
 			: t("cli.commands.login.logged_in", { provider: info.name });
 		process.stdout.write(chalk.green(`\n${signedIn}\n`));
-		const broker = await resolveAuthBrokerConfig();
-		const saved = broker
-			? t("cli.commands.login.credentials_broker", { url: broker.url })
-			: t("cli.commands.login.credentials_path", { path: getAgentDbPath() });
+		const path = await credentialStoreLabel(info.storeCredentialsAs ?? info.id);
+		const saved = t("cli.commands.login.credentials_path", { path });
 		process.stdout.write(chalk.dim(`${saved}\n`));
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

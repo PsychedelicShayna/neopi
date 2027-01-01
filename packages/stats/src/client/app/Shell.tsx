@@ -27,7 +27,7 @@ const RANGE_OPTIONS = TIME_RANGES.map((range, i) => ({
 
 /**
  * Fixed glass topbar + naked sidebar framing one inset content panel. Owns
- * the global keyboard shortcuts: `1`–`6` pick a range, `g` then a letter jumps
+ * the global keyboard shortcuts: `1`–`8` pick a range, `g` then a letter jumps
  * to a page.
  */
 export function Shell({ section, onSectionChange, range, onRangeChange, children }: ShellProps) {
@@ -126,7 +126,7 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 				))}
 				<div className="sidebar-foot micro">
 					<span>
-						<span className="kbd">1</span>–<span className="kbd">6</span> {tr("shell.range", "range")}
+						<span className="kbd">1</span>–<span className="kbd">8</span> {tr("shell.range", "range")}
 					</span>
 					<span>
 						<span className="kbd">G</span> {tr("shell.jump", "then letter to jump")}
